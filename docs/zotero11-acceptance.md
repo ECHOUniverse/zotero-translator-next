@@ -89,7 +89,7 @@
 
 | 真机项 | 自动化计划覆盖（未执行，不替代真机） |
 | --- | --- |
-| 1 多主窗口 | 计划用例：`multi-window.test.ts` 多主窗口用例用 `Zotero.openMainWindow` 建第二窗口（能力检测），分别打开阅读器并检查任务只定向各自窗口/标签、`pickMainWindow` 显式选择；Zotero 10 无此 API 时明确 skip（不算覆盖） |
+| 1 多主窗口 | 计划用例：`multi-window.test.ts` 多主窗口用例用 `Zotero.openMainWindow` 建第二窗口（能力检测），分别打开阅读器并检查任务只定向各自窗口/标签、`pickMainWindow` 显式选择；Zotero 10 虽有 `openMainWindow`，但 `Reader.open` 不支持 `window` 目标参数，该定向用例明确 skip（不算覆盖；Zotero 10 独立阅读器窗口由下方专门用例覆盖） |
 | 2 无库视图窗口 | 计划的 Zotero 11 用例：`Reader.open(..., { openInWindow: true })` 打开 reader-only 主窗口，按公开字段检查有 `Zotero_Tabs` 且无 `libraryView`（或 `selectedIsLibrary===false`），卡片只出现在该窗口，原窗口不变；Zotero 10 形态走独立窗口用例 |
 | 3 多库标签 | 计划的 Zotero 11 用例：`Zotero_Tabs.addLibraryTab` 开两个 library 标签并切换，检查选中 library 时 `getReaderForWindow` 为 undefined、切回 reader 后上下文与卡片不丢；API 不存在时明确 skip（不算覆盖） |
 | 4 阅读器新窗口 | 计划用例按实际形态分支：Zotero 11 验证新主窗口的 reader 区块，Zotero 10 验证注入 `#ztr-standalone-reader-panel` 及工具栏/下拉/历史区域；均拟通过阅读器公开入口或上下文管理器检查任务定向，关闭后主窗口可用 |

@@ -454,6 +454,19 @@ describe("multi-window adaptation", function () {
           "当前 Zotero 无公开 openMainWindow，无法开第二主窗口",
         );
       }
+      // Zotero 10 也有 openMainWindow，但其 Reader.open 不支持公开的
+      // `window` 选项；该选项无法从函数签名可靠反射检测，因此此定向用例
+      // 仅在 Zotero 11+ 运行。Zotero 10 的独立阅读器窗口由下方专门用例覆盖。
+      const zoteroMajor = Number.parseInt(
+        String((Zotero as any).version ?? "").split(".")[0],
+        10,
+      );
+      if (Number.isFinite(zoteroMajor) && zoteroMajor < 11) {
+        skipWithReason(
+          this,
+          "Zotero 10 的 Reader.open 不支持 window 目标参数，多主窗口定向由 Zotero 11+ 用例覆盖",
+        );
+      }
       const win1 = pickMainWindow() as any;
       if (!win1?.ZoteroPane) {
         skipWithReason(this, "首主窗口无 ZoteroPane，无法验证多主窗口定向");
