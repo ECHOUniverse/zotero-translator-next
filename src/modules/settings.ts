@@ -43,6 +43,85 @@ function menupopupOf(menulist: Element): Element | null {
   return menulist.querySelector("menupopup");
 }
 
+/**
+ * 靠 XHTML `preference=` 绑定的渠道配置键（顺序 / 启用开关 / 自定义渠道
+ * 增删已有各自的通知路径，不在此列）。这些输入变化时偏好由 Zotero
+ * 的 preference 绑定写入（绑定在 load 前已注册 input/change/command），
+ * 本模块只负责随后的缓存失效与全应用广播。
+ */
+export const CHANNEL_CONFIG_PREF_KEYS: readonly string[] = [
+  "bing.azureKey",
+  "bing.azureRegion",
+  "deepseek.apiKey",
+  "deepseek.baseURL",
+  "deepseek.model",
+  "tencent.secretId",
+  "tencent.secretKey",
+  "tencent.region",
+  "baidu.appId",
+  "baidu.appKey",
+  "aliyun.accessKeyId",
+  "aliyun.accessKeySecret",
+  "aliyun.endpoint",
+  "qwenmt.apiKey",
+  "qwenmt.baseURL",
+  "qwenmt.model",
+  "qwenmt.domains",
+];
+
+const channelConfigPrefKeySet = new Set(CHANNEL_CONFIG_PREF_KEYS);
+
+export function isChannelConfigPrefKey(
+  key: string | null | undefined,
+): boolean {
+  return Boolean(key && channelConfigPrefKeySet.has(key));
+}
+
+/** 渠道配置变更后的统一通知：先失效缓存渠道服务，再广播给全部已打开侧栏 */
+export function notifyChannelConfigChanged(): void {
+  channelRegistry.invalidate();
+  notifyChannelPrefsChanged();
+}
+
+type ChannelSyncTargetLike = {
+  getAttribute?: (name: string) => string | null;
+  preference?: string;
+};
+
+type ChannelSyncDocLike = {
+  addEventListener: (type: string, handler: (event: any) => void) => void;
+  __ztrChannelConfigSyncAttached?: boolean;
+};
+
+/**
+ * 在偏好文档上委托监听渠道配置输入的 input/change/command。
+ *
+ * preference 绑定在 load 前已注册在元素上，且本监听在初始化时（load 中）
+ * 才挂到文档冒泡阶段，故事件到达这里时偏好已写入，可安全失效缓存并广播。
+ * 非渠道配置输入（如目标语言）不会命中；同一值经 input+change
+ * 重复到达时可能重复广播一次（仅失效缓存与刷新下拉，无正确性副作用）。
+ */
+export function attachChannelConfigSync(
+  doc: ChannelSyncDocLike,
+  onChanged: () => void = notifyChannelConfigChanged,
+): void {
+  if (doc.__ztrChannelConfigSyncAttached) return;
+  doc.__ztrChannelConfigSyncAttached = true;
+  const handler = (event: any): void => {
+    const target = event?.target as ChannelSyncTargetLike | null | undefined;
+    if (!target || typeof target !== "object") return;
+    const prefKey =
+      (typeof target.getAttribute === "function"
+        ? target.getAttribute("preference")
+        : undefined) ?? target.preference;
+    if (!isChannelConfigPrefKey(prefKey)) return;
+    onChanged();
+  };
+  doc.addEventListener("input", handler);
+  doc.addEventListener("change", handler);
+  doc.addEventListener("command", handler);
+}
+
 const XUL_NS = "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul";
 
 function createMenuItem(doc: Document, value: string, label: string): Element {
@@ -78,12 +157,48 @@ export async function registerPreferencePane(): Promise<void> {
     src: "content/preferences.xhtml",
     label: getString("pref-title"),
     image: `chrome://${config.addonRef}/content/icons/favicon@0.5x.png`,
+    // 官方方式加载偏好页脚本（替代页内联脚本/onload，Zotero 11/Firefox 153 兼容）
+    scripts: [`chrome://${config.addonRef}/content/scripts/ztr-preferences.js`],
     stylesheets: [`chrome://${config.addonRef}/content/preferences.css`],
   });
 }
 
+function isUsableMainWindow(win: any): boolean {
+  return Boolean(win && !win.closed && typeof win.openDialog === "function");
+}
+
+/** 解析偏好窗口应依附的主窗口：首选窗口 > 最近窗口 > 有焦点/带 ZoteroPane 的窗口 */
+function resolveMainWindow(preferredWindow?: Window | null): any | null {
+  if (isUsableMainWindow(preferredWindow)) return preferredWindow;
+  try {
+    const wm = (globalThis as any).Components?.classes[
+      "@mozilla.org/appshell/window-mediator;1"
+    ]?.getService?.(
+      (globalThis as any).Components.interfaces.nsIWindowMediator,
+    );
+    const recent = wm?.getMostRecentWindow?.("navigator:browser");
+    if (isUsableMainWindow(recent)) return recent;
+  } catch {
+    // 无 window-mediator 时回落到 Zotero API
+  }
+  try {
+    const wins = ((Zotero as any).getMainWindows?.() ?? []).filter(
+      isUsableMainWindow,
+    );
+    return (
+      wins.find((win: any) => win.document?.hasFocus?.()) ??
+      wins.find((win: any) => win.ZoteroPane) ??
+      wins[wins.length - 1] ??
+      null
+    );
+  } catch {
+    return null;
+  }
+}
+
 /** 打开插件偏好面板（无 LLM 渠道提示的"打开设置"直达入口） */
-export function openPluginPreferences(): void {
+export function openPluginPreferences(preferredWindow?: Window | null): void {
+  const mainWindow = resolveMainWindow(preferredWindow);
   try {
     const opener = (Zotero.Utilities.Internal as any)?.openPreferences;
     if (typeof opener === "function") {
@@ -94,7 +209,7 @@ export function openPluginPreferences(): void {
     // 回落：直接打开偏好窗口（默认页）
   }
   try {
-    Zotero.getMainWindows()[0]?.openDialog(
+    mainWindow?.openDialog(
       "chrome://zotero/content/preferences/preferences.xhtml",
       "zotero-prefs",
       "chrome,titlebar,centerscreen,resizable=yes",
@@ -115,6 +230,9 @@ export function initPrefsWindow(win: Window): void {
     // 偏好面板可能无 MozXULElement
   }
   fetchedDeepSeekModels = [];
+
+  // 渠道配置输入（preference= 绑定）变化时同步已打开侧栏与渠道服务缓存
+  attachChannelConfigSync(doc as unknown as ChannelSyncDocLike);
 
   const orderBox = doc.querySelector(
     "#ztr-channel-order",
@@ -335,6 +453,7 @@ function initBingModeUI(doc: Document): void {
     if (input?.name !== "ztr-bing-mode" || !input.checked) return;
     prefs.bingMode = input.value === "azure" ? "azure" : "edge";
     syncBingModeUI(doc);
+    notifyChannelConfigChanged();
   });
 }
 
@@ -501,6 +620,7 @@ function initDeepSeekUI(doc: Document): void {
       custom.value = menulist.value;
       prefs.deepseekModel = menulist.value;
       syncLegacyHint(doc, menulist.value);
+      notifyChannelConfigChanged();
     }
   });
   custom.addEventListener("change", () => {

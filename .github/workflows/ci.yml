@@ -52,13 +52,86 @@ jobs:
           name: build-result
           path: .scaffold/build
 
+  # Zotero 集成测试双版本矩阵：固定官方版本直链（10.0.11 与 11.0-beta.15+738790170）
   test:
+    name: Zotero integration (${{ matrix.zotero_name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - zotero_name: zotero10-stable
+            zotero_version: "10.0.11"
+            zotero_url: "https://download.zotero.org/client/release/10.0.11/Zotero-10.0.11_linux-x86_64.tar.xz"
+          - zotero_name: zotero11-beta
+            zotero_version: "11.0-beta.15+738790170"
+            zotero_url: "https://download.zotero.org/client/beta/11.0-beta.15%2B738790170/Zotero-11.0-beta.15%2B738790170_linux-x86_64.tar.xz"
     env:
       # startup 里 MyMemory 真网络用例在 CI skip；阅读器回归走 stub 渠道
       CI: "true"
     steps:
       - name: Setup JS
         uses: zotero-plugin-dev/workflows/setup-js@main
-      - run: npm run test
+      - name: Download Zotero (${{ matrix.zotero_name }} ${{ matrix.zotero_version }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL="${{ matrix.zotero_url }}"
+          EXPECTED_VERSION="${{ matrix.zotero_version }}"
+          echo "download fixed zotero version=$EXPECTED_VERSION url=$URL"
+          mkdir -p "$RUNNER_TEMP/zotero-pkg"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zotero.tar.xz" "$URL"
+          ls -lh "$RUNNER_TEMP/zotero.tar.xz"
+          mkdir -p "$RUNNER_TEMP/zotero"
+          tar -xpf "$RUNNER_TEMP/zotero.tar.xz" -C "$RUNNER_TEMP/zotero" --strip-components=1
+          test -x "$RUNNER_TEMP/zotero/zotero"
+          # 版本断言优先读 application.ini 的 Version；找不到该文件/字段时明确报错，
+          # 不静默放行（避免下错/下偏版本仍绿）。
+          # strip-components=1 后当前结构为 zotero/app/application.ini
+          # （11 安装包实测条目 Zotero_linux-x86_64/app/application.ini）；
+          # 不限深度查找并断言恰好一个，避免深度变化时漏找或 head -n 1 拿到不确定文件。
+          INI_LIST="$(find "$RUNNER_TEMP/zotero" -name application.ini | sort)"
+          INI_COUNT="$(printf '%s\n' "$INI_LIST" | grep -c . || true)"
+          if [ "$INI_COUNT" != "1" ]; then
+            echo "::error::application.ini 数量应为 1，实际 $INI_COUNT (期望版本 $EXPECTED_VERSION)，候选: $INI_LIST"
+            find "$RUNNER_TEMP/zotero" | head -n 100
+            exit 1
+          fi
+          INI="$INI_LIST"
+          if ! ACTUAL_VERSION="$(grep -E '^Version=' "$INI" | head -n 1 | cut -d= -f2- | tr -d '\r' | sed 's/^ *//; s/ *$//')"; then
+            echo "::error::application.ini 中未找到 Version= 字段: $INI"
+            exit 1
+          fi
+          if [ -z "$ACTUAL_VERSION" ]; then
+            echo "::error::application.ini 的 Version= 为空: $INI"
+            exit 1
+          fi
+          echo "application.ini=$INI actual_version=$ACTUAL_VERSION expected=$EXPECTED_VERSION"
+          # 精确比较，不做归一化/静默放行。11.0-beta.15+738790170 已实测其
+          # application.ini 原文即 "Version=11.0-beta.15+738790170"（带 + 与 beta）。
+          if [ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" ]; then
+            echo "::error::Zotero 版本不匹配: actual=$ACTUAL_VERSION expected=$EXPECTED_VERSION"
+            exit 1
+          fi
+          # 写入后续步骤环境；scaffold 读 ZOTERO_PLUGIN_ZOTERO_BIN_PATH 后
+          # 跳过自动下载（见 prepareHeadless/installZoteroLinux），未设置则报 No Zotero Found。
+          echo "ZOTERO_PLUGIN_ZOTERO_BIN_PATH=$RUNNER_TEMP/zotero/zotero" >> "$GITHUB_ENV"
+          # 仅作诊断探针：无头环境下 --version 可能因缺少显示失败，不作为下载成功判据
+          # （可执行文件存在性与版本已由上面的 test -x / application.ini 断言保证）
+          "$RUNNER_TEMP/zotero/zotero" --version || true
+      # 无需在此手动装 xvfb：job env 已设 CI=true，scaffold 测试器据此走 headless，
+      # prepareHeadless() 会自动安装 xvfb/x11-xkb-utils/xkb-data 并启动 Xvfb，
+      # 且因已设置 ZOTERO_PLUGIN_ZOTERO_BIN_PATH 跳过自动下载 Zotero。
+      - name: Run Zotero integration tests (${{ matrix.zotero_name }})
+        run: npm test
+      - name: Upload test artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zotero-integration-${{ matrix.zotero_name }}
+          path: |
+            .scaffold/test/**
+            .scaffold/build/**
+          if-no-files-found: ignore
+          retention-days: 7

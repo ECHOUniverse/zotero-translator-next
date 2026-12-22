@@ -46,12 +46,24 @@ import {
   joinRegions,
   type SelectionRegion,
 } from "../modules/selection";
+import type { ReaderContextStore } from "../modules/reader-context";
+import {
+  getReaderByTabID,
+  getReaderForNode,
+  getTabIDForNode,
+  listMainWindows,
+  logicalItemID,
+  topWindowFrom,
+  windowFromNode,
+  type ReaderLike,
+} from "../modules/window-context";
 import { headTail } from "../utils/truncate";
 import { renderContent, finalizeMarkdownContent } from "../utils/renderContent";
 import {
   TARGET_LANGUAGES,
   TARGET_LANGUAGE_CODES,
 } from "../constants/languages";
+import { config } from "../../package.json";
 
 export const READER_PANE_ID = "translator-reader";
 
@@ -72,15 +84,22 @@ function el(doc: Document, tag: string): any {
   return doc.createElementNS(HTML_NS, tag);
 }
 
-/** 工具栏当前选中的渠道（翻译入口读取） */
-export function getSelectedChannelId(): string {
-  return resolveActiveChannelId();
+/** 工具栏当前选中的渠道（翻译入口读取；可带阅读器上下文按标签隔离） */
+export function getSelectedChannelId(readerContextId?: string): string {
+  return resolveActiveChannelId(readerContextId);
 }
 
 let summaryManager: SummaryManager | null = null;
-let lastSuccessTask: TranslateTaskInfo | null = null;
+/** 阅读器上下文存储（registerSections 时配齐；与 ReaderModule 共用一份） */
+let readerContextStore: ReaderContextStore | null = null;
+/** 跨区域选区管理器（registerSections 时配齐；独立阅读器面板复用同一份按 itemID 共享的选区） */
+let selectionManagerRef: SelectionManager | null = null;
+/**
+ * 全局最近成功任务的旧导出兼容：改为直接查 TranslateManager 的
+ * 全量最近成功任务，不再维护本模块的全局可变状态。
+ */
 export function getLastSuccessTask(): TranslateTaskInfo | null {
-  return lastSuccessTask;
+  return translateManager?.getLastSuccessTaskByContext() ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -90,26 +109,147 @@ export function getLastSuccessTask(): TranslateTaskInfo | null {
 interface SectionCtx {
   paneID: string;
   kind: "reader" | "item";
+  /** 不长期缓存 doc：始终由 body.ownerDocument 动态得出（标签可跨窗口移动） */
   doc: Document;
   body: HTMLDivElement;
   itemID: number | null;
   tabType: "library" | "reader";
   rendered: boolean;
+  /** 显式绑定的阅读器（Zotero 10 独立阅读器窗口面板用；常规区块为 null 走标签解析） */
+  reader: ReaderLike | null;
+  /** 本区块进行中的总结 token（销毁时统一取消，含历史条目内联总结） */
+  summaryTokens: Set<CancelToken>;
+  /** 本区块所属阅读器标签的上下文标识（任务定向/渠道隔离用，异步发起时捕获） */
+  readerContextId: string | null;
+  /** contexts Map 的键（destroy 时据此删除） */
+  key: string;
   /** onInit 提供的刷新入口（任务/数据变化时调用） */
   refresh: (() => Promise<void>) | null;
   /** 订阅解绑 */
   unsubscribe: (() => void) | null;
   /** 跨区域选区管理器（reader 区块持有） */
   selection: SelectionManager | null;
+  /** destroyCtx 后置 true：异步回调（历史刷新等）据此丢弃结果 */
+  destroyed: boolean;
+  /** 历史刷新单调请求序号：后发请求使在途旧请求过期 */
+  historySeq: number;
 }
 
 const contexts = new Map<string, SectionCtx>();
 
-function ctxKey(body: HTMLElement): string {
-  return body.dataset.ztrKey ?? (body.dataset.ztrKey = `c${contexts.size}`);
+/** 节点所属标签 id（window-context 契约接口，内部已做能力检测与异常回退） */
+function tabIDForNode(node: Node | null | undefined): string | undefined {
+  return getTabIDForNode(node);
 }
 
-function getCtx(body: HTMLElement): SectionCtx | undefined {
+/**
+ * 解析本区块当前归属的阅读器（精确绑定所属标签）：
+ * 1) 显式绑定的 reader（独立阅读器面板）优先；
+ * 2) body 有 tabID 时只认该标签的 reader，暂不可用返回 undefined，
+ *    绝不回退窗口当前选中的另一个标签；
+ * 3) 无 tabID 的旧布局才按 body 所在窗口动态解析。
+ */
+function resolveReaderForCtx(ctx: SectionCtx): ReaderLike | undefined {
+  if (ctx.reader) return ctx.reader;
+  const tabID = tabIDForNode(ctx.body);
+  if (tabID) return getReaderByTabID(tabID);
+  return getReaderForNode(ctx.body);
+}
+
+/**
+ * 刷新并返回本区块的阅读器上下文标识。显式 reader / 有 tabID 的 reader 走
+ * store.getOrCreateForReader（标签移动/重建复用同一稳定 id）；有 tabID 但
+ * reader 未加载、且本区块属于阅读器标签（tabType=reader）时走
+ * getOrCreateByTabID 恢复/创建。library 标签不是阅读器标签：其区块不得
+ * 新建上下文。注意 onInit 时 tabType 默认为 library：reader 已加载时走
+ * 上面的 reader 分支不受影响；reader 未加载时等 onItemChange 置 reader
+ * 后再由本函数走按 tabID 分支。不再用 slice 假设 context id 形状。
+ */
+function refreshCtxReaderContextId(ctx: SectionCtx): string | null {
+  const hasTabID = Boolean(tabIDForNode(ctx.body));
+  const reader = resolveReaderForCtx(ctx);
+  if (reader && (ctx.reader || reader.tabID || hasTabID)) {
+    if (readerContextStore) {
+      ctx.readerContextId = readerContextStore.getOrCreateForReader(reader).id;
+    }
+    return ctx.readerContextId;
+  }
+  if (
+    !ctx.reader &&
+    hasTabID &&
+    readerContextStore &&
+    ctx.tabType === "reader"
+  ) {
+    ctx.readerContextId = readerContextStore.getOrCreateByTabID(
+      tabIDForNode(ctx.body)!,
+    ).id;
+    return ctx.readerContextId;
+  }
+  // 无 tabID 的旧布局：reader 已存在且本区块是阅读器标签时才创建上下文，
+  // library 区块不因窗口当前阅读器被解析到而误建（onInit 默认 tabType
+  // 为 library，reader 标签随后由 onItemChange 置为 reader 再创建）。
+  if (reader && readerContextStore && ctx.tabType === "reader") {
+    ctx.readerContextId = readerContextStore.getOrCreateForReader(reader).id;
+  }
+  return ctx.readerContextId;
+}
+
+/**
+ * 任务是否定向到本区块：带 readerContextId 的任务只认本区块当前 context id
+ * （解析不出返回 false，禁止用 itemID 回退导致同文献双标签互串）；
+ * 只有无上下文旧任务才按 itemID 匹配。
+ */
+function taskBelongsToCtx(ctx: SectionCtx, task: TranslateTaskInfo): boolean {
+  if (task.readerContextId) {
+    const mine = refreshCtxReaderContextId(ctx);
+    return Boolean(mine) && task.readerContextId === mine;
+  }
+  return task.itemID != null && task.itemID === ctx.itemID;
+}
+
+/**
+ * 单个任务更新分发到某个区块（订阅回调与单测共用）：
+ * - 结果卡片：严格按 taskBelongsToCtx 定向，只渲染到发起标签；
+ * - 历史列表：历史按文献共享，任务成功且 itemID 与本区块相同（即使
+ *   readerContextId 属于同文献另一标签）时也要刷新本区块历史；
+ *   无上下文旧任务走 taskBelongsToCtx 的 itemID 匹配，行为不变。
+ * deps 仅供单测注入计数桩，生产路径走默认真实渲染/刷新。
+ */
+export function dispatchTaskToCtx(
+  ctx: SectionCtx,
+  task: TranslateTaskInfo,
+  deps: {
+    renderCard?: (ctx: SectionCtx, task: TranslateTaskInfo) => void;
+    refreshHistory?: (ctx: SectionCtx) => void;
+    hasRoot?: (ctx: SectionCtx) => boolean;
+  } = {},
+): void {
+  if (!ctx.rendered || ctx.destroyed) return;
+  const belongs = taskBelongsToCtx(ctx, task);
+  if (belongs) {
+    const hasRoot = deps.hasRoot
+      ? deps.hasRoot(ctx)
+      : Boolean(sectionRoot(ctx));
+    if (!hasRoot) return;
+    (deps.renderCard ?? renderResultCard)(ctx, task);
+  }
+  if (task.status !== "success") return;
+  const sameItem =
+    task.itemID != null && ctx.itemID != null && task.itemID === ctx.itemID;
+  if (belongs || sameItem) {
+    (deps.refreshHistory ?? refreshHistoryFor)(ctx);
+  }
+}
+
+/** 单调递增计数器：销毁后重建不与存活区块键碰撞（旧实现用 contexts.size 会重号） */
+let ctxSeq = 0;
+
+function ctxKey(body: HTMLElement): string {
+  return body.dataset.ztrKey ?? (body.dataset.ztrKey = `c${++ctxSeq}`);
+}
+
+/** 按 body 取区块上下文（导出供单测驱动真实 onInit/onDestroy 流程） */
+export function getCtx(body: HTMLElement): SectionCtx | undefined {
   return contexts.get(ctxKey(body));
 }
 
@@ -121,8 +261,12 @@ export function registerSections(
   translate: TranslateManager,
   summary: SummaryManager,
   selection: SelectionManager,
+  readerContexts?: ReaderContextStore,
 ): { readerPaneID: string } {
   summaryManager = summary;
+  translateManager = translate;
+  selectionManagerRef = selection;
+  if (readerContexts) readerContextStore = readerContexts;
   const pluginID = "zotero-translator-next@echouniverse.io";
 
   // 阅读器侧栏区块（仅 tabType='reader' 显示）
@@ -165,6 +309,8 @@ export function registerSections(
       if (ctx) {
         ctx.tabType = tabType === "reader" ? "reader" : "library";
         ctx.itemID = item?.id ?? null;
+        refreshCtxReaderContextId(ctx);
+        syncChannelSelectForCtx(ctx);
         // 选区块激活条件依赖 tabType + itemID，随条目变化更新
         updateSelectionBlock(ctx);
         void refreshHistoryFor(ctx);
@@ -176,6 +322,7 @@ export function registerSections(
       if (!ctx) return;
       ctx.rendered = true;
       ctx.itemID = item?.id ?? null;
+      refreshCtxReaderContextId(ctx);
       renderSection(translate, ctx);
       updateSelectionBlock(ctx);
     },
@@ -184,11 +331,256 @@ export function registerSections(
       const ctx = getCtx(body as HTMLDivElement);
       if (!ctx) return;
       ctx.itemID = item?.id ?? null;
+      refreshCtxReaderContextId(ctx);
       await refreshHistoryFor(ctx);
+    },
+    onDestroy: ({ body }) => {
+      const ctx = getCtx(body as HTMLDivElement);
+      if (ctx) destroyCtx(ctx);
     },
   });
 
   return { readerPaneID: READER_PANE_ID };
+}
+
+/** 区块销毁：解绑任务/选区订阅、移出上下文表与工具栏登记表；不触碰按 itemID 共享的选区 */
+function destroyCtx(ctx: SectionCtx): void {
+  // 先置销毁标记并失效在途历史刷新：之后任何 await 返回都不得再写 DOM
+  ctx.destroyed = true;
+  ctx.historySeq++;
+  // 取消本区块全部进行中的总结（含历史条目内联总结容器）
+  for (const token of ctx.summaryTokens) {
+    try {
+      token.cancel();
+    } catch {
+      // 忽略
+    }
+  }
+  ctx.summaryTokens.clear();
+  try {
+    const boxes = ctx.body.querySelectorAll<HTMLElement>(
+      ".ztr-summary, .ztr-inline-summary",
+    );
+    for (const box of boxes) {
+      runningTokens.get(box)?.cancel();
+      runningTokens.delete(box);
+    }
+    const mainBox = summaryBox(ctx);
+    if (mainBox) {
+      runningTokens.get(mainBox)?.cancel();
+      runningTokens.delete(mainBox);
+    }
+  } catch {
+    // body 已脱离文档时忽略
+  }
+  try {
+    ctx.unsubscribe?.();
+  } catch {
+    // 忽略解绑异常，继续清理登记
+  }
+  ctx.unsubscribe = null;
+  contexts.delete(ctx.key);
+  for (const select of [...channelSelects]) {
+    if (ctx.body.contains(select)) channelSelects.delete(select);
+  }
+  for (const select of [...langSelects]) {
+    if (ctx.body.contains(select)) langSelects.delete(select);
+  }
+}
+
+/**
+ * 插件关闭时注销区块运行时：偏好观察者 + 渠道配置订阅 + 全部区块订阅。
+ * 供 hooks.onShutdown 调用（幂等，可重复调用）。
+ */
+export function unregisterSectionsRuntime(): void {
+  unregisterTargetLangObserver();
+  try {
+    channelPrefsUnsubscribe?.();
+  } catch {
+    // 忽略
+  }
+  channelPrefsUnsubscribe = null;
+  channelPrefsSubscribed = false;
+  for (const ctx of [...contexts.values()]) destroyCtx(ctx);
+}
+
+const XUL_NS = "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul";
+const STANDALONE_PANEL_ID = "ztr-standalone-reader-panel";
+const STANDALONE_CSS_HREF =
+  "chrome://zotero-translator-next/content/zoteroPane.css";
+
+/** 独立面板的 HTML 骨架（与 readerBodyXHTML 等价的 DOM 版：外层 wrapper + section 根） */
+function buildStandaloneBody(doc: Document): HTMLDivElement {
+  const wrapper = el(doc, "div");
+  wrapper.className = "ztr-standalone-body";
+  wrapper.dataset.ztrStandalone = "1";
+  const root = el(doc, "div");
+  root.className = "ztr-section";
+  root.id = "ztr-reader-section";
+  const parts: [string, string][] = [
+    ["div", "ztr-toolbar"],
+    ["div", "ztr-selection"],
+    ["div", "ztr-section-title-row"],
+    ["div", "ztr-result"],
+    ["div", "ztr-summary"],
+    ["div", "ztr-section-title-row"],
+    ["div", "ztr-history"],
+  ];
+  const ids = [
+    "ztr-reader-toolbar",
+    "ztr-reader-selection",
+    "ztr-reader-current-title",
+    "ztr-reader-result",
+    "ztr-reader-summary",
+    "ztr-reader-history-title",
+    "ztr-reader-history",
+  ];
+  parts.forEach(([tag, className], index) => {
+    const node = el(doc, tag);
+    node.className = className;
+    node.id = ids[index];
+    if (ids[index] === "ztr-reader-selection") node.hidden = true;
+    root.append(node);
+  });
+  wrapper.append(root);
+  return wrapper;
+}
+
+function ensureStandaloneStylesheet(doc: Document): void {
+  try {
+    const existing = doc.querySelector(`link[href="${STANDALONE_CSS_HREF}"]`);
+    if (existing) return;
+    const link = doc.createElementNS(HTML_NS, "link");
+    link.setAttribute("rel", "stylesheet");
+    link.setAttribute("href", STANDALONE_CSS_HREF);
+    const container =
+      doc.head ?? doc.querySelector("linkset") ?? doc.documentElement;
+    container?.append(link);
+  } catch {
+    // 样式注入失败不阻断面板功能
+  }
+}
+
+/**
+ * Zotero 10 无标签栏独立阅读器窗口面板：
+ * 在 `#zotero-reader` 所在同一横向 hbox 内、紧跟其后追加 XUL vbox（即阅读器右侧侧栏，而非根纵向布局中的下方），内放与 reader 区块相同的
+ * HTML 骨架并复用区块渲染/订阅/历史/选区/总结逻辑。
+ * 重复挂载同窗口先清理旧面板；返回的 disposer 与窗口 unload 均幂等清理
+ * 面板与订阅并取消进行中总结，不触碰按 itemID 共享的选区。
+ */
+export function mountStandaloneReaderSection(
+  win: Window,
+  reader: ReaderLike,
+): (() => void) | null {
+  const doc = (win as Window).document as Document | undefined;
+  if (!doc || !reader) return null;
+
+  // 同窗口重复挂载：先清理旧面板（幂等替换）
+  const oldPanel = doc.getElementById(STANDALONE_PANEL_ID);
+  if (oldPanel) {
+    for (const oldCtx of [...contexts.values()]) {
+      if (oldCtx.body.parentElement === (oldPanel as unknown as Element)) {
+        destroyCtx(oldCtx);
+      }
+    }
+    oldPanel.remove();
+  }
+
+  const readerEl = doc.getElementById("zotero-reader");
+  const hbox = readerEl?.parentNode;
+  if (!readerEl || !hbox) return null;
+
+  const createXUL = (doc as Document & { createXULElement?: Function })
+    .createXULElement;
+  const panel = (
+    createXUL
+      ? (createXUL.call(doc, "vbox") as Element)
+      : doc.createElementNS(XUL_NS, "vbox")
+  ) as Element;
+  panel.setAttribute("id", STANDALONE_PANEL_ID);
+  panel.setAttribute("flex", "0");
+  panel.setAttribute("class", "ztr-standalone-reader-panel");
+
+  const body = buildStandaloneBody(doc);
+  panel.append(body as unknown as Node);
+  // 与 #zotero-reader 同在横向 hbox 内并排：hbox 子级为 [zotero-reader, panel]
+  hbox.insertBefore(panel, readerEl.nextSibling);
+  ensureStandaloneStylesheet(doc);
+
+  if (!translateManager) {
+    panel.remove();
+    return null;
+  }
+
+  const ctxHolder: { current?: SectionCtx } = {};
+  try {
+    initCtx(translateManager, {
+      paneID: READER_PANE_ID,
+      kind: "reader",
+      body,
+      refresh: async () => {
+        if (ctxHolder.current) await refreshHistoryFor(ctxHolder.current);
+      },
+    });
+  } catch {
+    panel.remove();
+    return null;
+  }
+  const ctx = getCtx(body);
+  if (!ctx) {
+    panel.remove();
+    return null;
+  }
+  ctxHolder.current = ctx;
+  try {
+    ctx.reader = reader;
+    ctx.kind = "reader";
+    ctx.tabType = "reader";
+    ctx.itemID = logicalItemID(reader.itemID);
+    if (selectionManagerRef) {
+      ctx.selection = selectionManagerRef;
+      const selUnsub = selectionManagerRef.subscribe(() => {
+        updateSelectionBlock(ctx);
+      });
+      const prevUnsub = ctx.unsubscribe;
+      ctx.unsubscribe = () => {
+        prevUnsub?.();
+        selUnsub();
+      };
+    }
+    refreshCtxReaderContextId(ctx);
+    ctx.rendered = true;
+    renderSection(translateManager, ctx);
+    updateSelectionBlock(ctx);
+    void refreshHistoryFor(ctx);
+  } catch {
+    try {
+      destroyCtx(ctx);
+    } catch {
+      // 忽略清理异常
+    }
+    panel.remove();
+    return null;
+  }
+
+  let disposed = false;
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      win.removeEventListener?.("unload", dispose);
+    } catch {
+      // 忽略
+    }
+    destroyCtx(ctx);
+    panel.remove();
+  };
+  try {
+    win.addEventListener("unload", dispose, { once: true });
+  } catch {
+    // 测试桩窗口无 addEventListener 时仅靠返回的 disposer 清理
+  }
+  return dispose;
 }
 
 /** onInit：保存上下文 + 订阅任务更新（notifier 式 hook，不渲染） */
@@ -201,30 +593,40 @@ function initCtx(
     refresh: () => Promise<void>;
   },
 ): void {
+  const key = ctxKey(init.body);
   const ctx: SectionCtx = {
     paneID: init.paneID,
     kind: init.kind,
-    doc: init.body.ownerDocument!,
+    // doc 不缓存：getter 实时读 body.ownerDocument，标签跨窗口移动后自动跟随
+    doc: init.body.ownerDocument as Document,
     body: init.body,
     itemID: null,
     tabType: "library",
     rendered: false,
+    reader: null,
+    summaryTokens: new Set<CancelToken>(),
+    readerContextId: null,
+    key,
     refresh: init.refresh,
     unsubscribe: null,
     selection: null,
+    destroyed: false,
+    historySeq: 0,
   };
-  contexts.set(ctxKey(init.body), ctx);
+  Object.defineProperty(ctx, "doc", {
+    enumerable: true,
+    get: () => init.body.ownerDocument as Document,
+  });
+  contexts.set(key, ctx);
+  refreshCtxReaderContextId(ctx);
   // 订阅任务状态变化：更新结果容器 + 成功时刷新历史列表（不触发区块级渲染）
   ctx.unsubscribe = translate.subscribe((task) => {
-    if (!ctx.rendered) return;
-    const root = sectionRoot(ctx);
-    if (!root) return;
-    renderResultCard(ctx, task);
-    if (task.status === "success") {
-      lastSuccessTask = task;
-      // 新翻译落库后刷新历史（含全局历史场景）
-      void refreshHistoryFor(ctx);
-    }
+    dispatchTaskToCtx(ctx, task, {
+      refreshHistory: (c) => {
+        // 新翻译落库后刷新仅本文献的历史（含另一标签发起的成功任务）
+        void refreshHistoryFor(c);
+      },
+    });
   });
 }
 
@@ -304,7 +706,7 @@ function renderSection(translate: TranslateManager, ctx: SectionCtx): void {
   buildSectionTitles(doc, root, ctx);
 
   // 结果卡片：最近任务（按条目隔离，见 renderResultCard）
-  const task = getLatestTask(translate);
+  const task = getLatestTask(translate, ctx);
   const box = resultBox(ctx);
   if (box && !box.hasChildNodes()) {
     if (task) {
@@ -362,30 +764,283 @@ function buildSectionTitles(
   allBtn.textContent = "📚";
   allBtn.title = getString("ztr-view-all-history");
   allBtn.addEventListener("click", () => {
-    openHistoryWindow(ctx.itemID);
+    const itemID = ctx.itemID;
+    openHistoryWindow(ctx, itemID);
   });
   tools.append(allBtn);
   histBox.append(tools);
 }
 
-/** 打开全部历史浏览窗口（chrome 独立窗口，由窗口内脚本自行渲染） */
+/** 历史窗口全局单例控制器（由 historyWindow.ts 加载时注册到 plugin data） */
+export interface HistoryWindowController {
+  /** 历史窗口对象（用于判活/聚焦） */
+  win: { closed?: boolean; focus?: () => void } | null;
+  /** 聚焦并切到指定条目（null = 未关联条目） */
+  showItem: (itemID: number | null) => void | Promise<void>;
+}
+
+type HistoryWindowLike = {
+  closed?: boolean;
+  focus?: () => void;
+  __ztrPendingItemID?: number | null;
+  addEventListener?: Window["addEventListener"];
+  removeEventListener?: Window["removeEventListener"];
+};
+
+function addonData(): Record<string, any> | null {
+  try {
+    return (Zotero as any)[config.addonInstance]?.data ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function getHistoryController(): HistoryWindowController | null {
+  return (
+    (addonData()?.historyWindowController as HistoryWindowController) ?? null
+  );
+}
+
+/** 能力检测取 window-mediator：优先全局 Services.wm，其次 Cc 服务 */
+function getWindowMediator(): any | null {
+  try {
+    const services = (globalThis as any).Services;
+    if (services?.wm) return services.wm;
+  } catch {
+    // ignore
+  }
+  try {
+    return Cc["@mozilla.org/appshell/window-mediator;1"].getService(
+      Ci.nsIWindowMediator,
+    );
+  } catch {
+    return null;
+  }
+}
+
+function usableHistoryWindow(win: any): HistoryWindowLike | null {
+  try {
+    return win && !win.closed ? (win as HistoryWindowLike) : null;
+  } catch {
+    return null;
+  }
+}
+
+function historyWindowMatches(win: any): boolean {
+  try {
+    if (win?.name === "ztr-history") return true;
+    const href = win?.location?.href;
+    return typeof href === "string" && href.includes("history.xhtml");
+  } catch {
+    return false;
+  }
+}
+
+function collectMediatorWindows(
+  wm: any,
+  type: string | null,
+  out: any[],
+  seen: Set<unknown>,
+): void {
+  try {
+    const enumerator = wm?.getEnumerator?.(type);
+    while (enumerator?.hasMoreElements?.()) {
+      const candidate = enumerator.getNext();
+      if (candidate && !seen.has(candidate)) {
+        seen.add(candidate);
+        out.push(candidate);
+      }
+    }
+  } catch {
+    // 某种枚举不可用时继续尝试下一种，不在此中止查找
+  }
+}
+
+/**
+ * 查找已存在但尚未注册 controller 的历史窗口。
+ * 只按 "ztr-history" 类型枚举可能枚举不到（窗口未以该类型登记时），
+ * 故再枚举 null（全部窗口）逐个按 name/location.href 匹配；
+ * 都找不到时保留 getMostRecentWindow("ztr-history") 安全回退。
+ */
+function findExistingHistoryWindow(): HistoryWindowLike | null {
+  const wm = getWindowMediator();
+  if (!wm) return null;
+  const seen = new Set<unknown>();
+  const candidates: any[] = [];
+  collectMediatorWindows(wm, "ztr-history", candidates, seen);
+  for (const candidate of candidates) {
+    const usable = usableHistoryWindow(candidate);
+    if (usable && historyWindowMatches(candidate)) return usable;
+  }
+  collectMediatorWindows(wm, null, candidates, seen);
+  for (const candidate of candidates) {
+    const usable = usableHistoryWindow(candidate);
+    if (usable && historyWindowMatches(candidate)) return usable;
+  }
+  try {
+    const recent = usableHistoryWindow(wm.getMostRecentWindow?.("ztr-history"));
+    if (recent) return recent;
+  } catch {
+    // 无 enumerator 时走最近窗口回退
+  }
+  try {
+    const recentAny = wm.getMostRecentWindow?.(null);
+    const usable = usableHistoryWindow(recentAny);
+    return usable && historyWindowMatches(recentAny) ? usable : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 打开全部历史浏览窗口（全应用单例）：
+ * - 已存在：聚焦现有窗口并切到请求的 itemID（发起窗口已关也能用）
+ * - 不存在：在发起区块所在窗口中 openDialog，条目经 dialog arguments 传入
+ */
 const HISTORY_WINDOW_FEATURES =
   "chrome,titlebar,centerscreen,resizable=yes,width=960,height=720";
 
-function openHistoryWindow(initialItemID: number | null): void {
+function usableMainWindow(win: any): any | null {
   try {
-    const inst = (Zotero as any).ZoteroTranslatorNext;
-    if (inst?.data) {
-      inst.data.historyWindowInitialItemID = initialItemID;
+    return win && !win.closed && typeof win.openDialog === "function"
+      ? win
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function windowHasFocus(win: any): boolean {
+  try {
+    return Boolean(win?.document?.hasFocus?.());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 选择新建历史窗口要依附的主窗口：
+ * 1) 发起区块所在窗口可用时保持原行为直接用它；
+ * 2) 否则优先 window-mediator 的最近浏览器窗口（navigator:browser）；
+ * 3) 再找有焦点的可用主窗口（mediator 枚举或 Zotero 主窗口列表）；
+ * 4) 都不可用时才回落到第一个可用主窗口（保持既有回退）。
+ */
+export function pickHistoryMainWindow(
+  fromWin: any,
+  mediator: any = getWindowMediator(),
+  mainWindows: readonly any[] = listMainWindows() as any[],
+): any | null {
+  const from = usableMainWindow(fromWin);
+  if (from) return from;
+  try {
+    const recent = usableMainWindow(
+      mediator?.getMostRecentWindow?.("navigator:browser"),
+    );
+    if (recent) return recent;
+  } catch {
+    // 无最近窗口能力时继续找焦点窗口
+  }
+  const focusedFromMediator: any[] = [];
+  collectMediatorWindows(
+    mediator,
+    "navigator:browser",
+    focusedFromMediator,
+    new Set(),
+  );
+  const focusedMediatorWin = focusedFromMediator.find(
+    (win) => usableMainWindow(win) && windowHasFocus(win),
+  );
+  if (focusedMediatorWin) return focusedMediatorWin;
+  const focusedMainWin = mainWindows.find(
+    (win) => usableMainWindow(win) && windowHasFocus(win),
+  );
+  if (focusedMainWin) return focusedMainWin;
+  return mainWindows.find((win) => usableMainWindow(win)) ?? null;
+}
+
+function openHistoryWindow(
+  ctx: SectionCtx,
+  initialItemID: number | null,
+): void {
+  const data = addonData();
+  try {
+    const existing = getHistoryController();
+    if (existing && usableHistoryWindow(existing.win)) {
+      try {
+        (existing.win as any)?.focus?.();
+      } catch {
+        // 聚焦失败不阻断切换
+      }
+      void existing.showItem(initialItemID);
+      return;
     }
-    const mainWin = Zotero.getMainWindows()[0] as any;
-    mainWin?.openDialog(
+    const preExisting = findExistingHistoryWindow();
+    if (preExisting) {
+      try {
+        preExisting.__ztrPendingItemID = initialItemID;
+        preExisting.focus?.();
+      } catch {
+        // pending 已落值时聚焦失败可忽略
+      }
+      return;
+    }
+    const opening = usableHistoryWindow(data?.historyWindowOpeningWindow);
+    if (opening) {
+      try {
+        opening.__ztrPendingItemID = initialItemID;
+        opening.focus?.();
+      } catch {
+        // 忽略
+      }
+      return;
+    }
+    const fromWin = topWindowFrom(windowFromNode(ctx.body)) as any;
+    const mainWin = pickHistoryMainWindow(fromWin);
+    if (!mainWin) return;
+    const opened = mainWin.openDialog(
       "chrome://zotero-translator-next/content/history.xhtml",
       "ztr-history",
       HISTORY_WINDOW_FEATURES,
       { initialItemID },
-    );
+    ) as HistoryWindowLike | undefined;
+    const openedWin = usableHistoryWindow(opened);
+    if (openedWin && data) {
+      data.historyWindowOpeningWindow = openedWin;
+      try {
+        openedWin.__ztrPendingItemID = initialItemID;
+      } catch {
+        // dialog arguments 兜底初始条目
+      }
+      const clearOpening = () => {
+        try {
+          const currentData = addonData();
+          if (currentData?.historyWindowOpeningWindow === openedWin) {
+            delete currentData.historyWindowOpeningWindow;
+          }
+        } catch {
+          // 忽略
+        }
+      };
+      try {
+        openedWin.addEventListener?.("unload", clearOpening, {
+          once: true,
+        });
+      } catch {
+        // 无监听能力时由 controller 注册清理兜底
+      }
+    }
   } catch (e) {
+    try {
+      const currentData = addonData();
+      if (
+        currentData &&
+        !usableHistoryWindow(currentData.historyWindowOpeningWindow)
+      ) {
+        delete currentData.historyWindowOpeningWindow;
+      }
+    } catch {
+      // 清理异常忽略
+    }
     ztoolkit.log(`openHistoryWindow failed: ${(e as Error).message}`);
   }
 }
@@ -482,10 +1137,12 @@ function renderResultCard(ctx: SectionCtx, task: TranslateTaskInfo): void {
         copyText(task.translatedText);
       }),
       actionButton(doc, getString("ztr-retry"), () => {
+        const readerContextId = refreshCtxReaderContextId(ctx) ?? undefined;
         void translateManager?.translate({
           sourceText: task.sourceText,
           itemID: task.itemID,
-          channelId: getSelectedChannelId(),
+          readerContextId,
+          channelId: getSelectedChannelId(readerContextId),
         });
       }),
     );
@@ -525,13 +1182,37 @@ function renderResultCard(ctx: SectionCtx, task: TranslateTaskInfo): void {
   }
 }
 
-/** 最近任务（当前处理中的或最新结束的） */
-function getLatestTask(translate: TranslateManager): TranslateTaskInfo | null {
-  const queued = translate.getQueued();
+/** 本区块最近任务：优先按阅读器上下文取最新任务（含在途状态由订阅持续推送） */
+function getLatestTask(
+  translate: TranslateManager,
+  ctx?: SectionCtx,
+): TranslateTaskInfo | null {
+  const contextId = ctx ? refreshCtxReaderContextId(ctx) : null;
+  if (contextId) {
+    return translate.getLatestTaskByContext(contextId);
+  }
+  // 无上下文时旧兼容：只认与当前条目匹配的在途/最近成功任务，不盲取全局最新
   const current = translate.getCurrent();
-  if (current) return current;
-  if (queued.length > 0) return queued[queued.length - 1];
-  return lastSuccessTask;
+  if (current && taskBelongsToCtxWindow(ctx, current)) return current;
+  const queued = translate.getQueued();
+  for (let i = queued.length - 1; i >= 0; i--) {
+    if (taskBelongsToCtxWindow(ctx, queued[i])) return queued[i];
+  }
+  const success = translate.getLastSuccessTaskByContext();
+  return success && taskBelongsToCtxWindow(ctx, success) ? success : null;
+}
+
+function taskBelongsToCtxWindow(
+  ctx: SectionCtx | undefined,
+  task: TranslateTaskInfo,
+): boolean {
+  if (task.readerContextId) {
+    // 带上下文的任务绝不宽松放行：必须与本区块当前 context id 精确一致
+    if (!ctx) return false;
+    return refreshCtxReaderContextId(ctx) === task.readerContextId;
+  }
+  if (!ctx) return true;
+  return task.itemID != null && task.itemID === ctx.itemID;
 }
 
 // ---------------------------------------------------------------------------
@@ -539,11 +1220,19 @@ function getLatestTask(translate: TranslateManager): TranslateTaskInfo | null {
 // ---------------------------------------------------------------------------
 
 const channelSelects = new Set<HTMLSelectElement>();
+const langSelects = new Set<HTMLSelectElement>();
 let channelPrefsSubscribed = false;
+let channelPrefsUnsubscribe: (() => void) | null = null;
+let targetLangObserver: symbol | null = null;
 
-function populateChannelSelect(select: HTMLSelectElement): void {
+function populateChannelSelect(
+  select: HTMLSelectElement,
+  readerContextId?: string | null,
+): void {
   const doc = select.ownerDocument;
   if (!doc) return;
+  const contextId = readerContextId ?? select.dataset.ztrCtxId ?? undefined;
+  if (contextId) select.dataset.ztrCtxId = contextId;
   select.replaceChildren();
   for (const meta of channelRegistry.listAll()) {
     const opt = el(doc, "option");
@@ -552,20 +1241,80 @@ function populateChannelSelect(select: HTMLSelectElement): void {
     opt.disabled = !meta.enabled || !meta.configured;
     select.append(opt);
   }
-  select.value = resolveActiveChannelId();
+  select.value = resolveActiveChannelId(contextId);
+}
+
+/** 同步某一区块渠道下拉到其标签的显式渠道（上下文解析完成后补刷） */
+function syncChannelSelectForCtx(ctx: SectionCtx): void {
+  const contextId = refreshCtxReaderContextId(ctx);
+  const select = ctx.body.querySelector<HTMLSelectElement>(
+    ".ztr-channel-select",
+  );
+  if (select) populateChannelSelect(select, contextId ?? undefined);
 }
 
 function ensureChannelPrefsSubscription(): void {
   if (channelPrefsSubscribed) return;
   channelPrefsSubscribed = true;
-  subscribeChannelPrefsChanged(() => {
+  channelPrefsUnsubscribe = subscribeChannelPrefsChanged(() => {
     for (const select of channelSelects) {
+      // 配置变更全局广播：每份下拉按自身标签上下文重解析
       populateChannelSelect(select);
     }
   });
 }
 
-function ensureChannelSelect(doc: Document, toolbar: HTMLDivElement): void {
+/** 偏好 targetLang 变更同步到全部已打开侧栏（含偏好窗口改动）；注册一次 */
+function ensureTargetLangObserver(): void {
+  if (targetLangObserver) return;
+  try {
+    const register = (Zotero.Prefs as any)?.registerObserver;
+    if (typeof register !== "function") return;
+    targetLangObserver = register.call(
+      Zotero.Prefs,
+      `${config.prefsPrefix}.targetLang`,
+      () => syncAllLangSelects(),
+      true,
+    ) as symbol;
+  } catch {
+    targetLangObserver = null;
+  }
+}
+
+function unregisterTargetLangObserver(): void {
+  if (!targetLangObserver) return;
+  try {
+    (Zotero.Prefs as any)?.unregisterObserver?.(targetLangObserver);
+  } catch {
+    // 忽略
+  }
+  targetLangObserver = null;
+}
+
+function syncAllLangSelects(): void {
+  for (const select of langSelects) {
+    const doc = select.ownerDocument;
+    const value = prefs.targetLang;
+    if (value && !TARGET_LANGUAGE_CODES.includes(value)) {
+      const exists = [...select.querySelectorAll("option")].some(
+        (o) => (o as HTMLOptionElement).value === value,
+      );
+      if (!exists && doc) {
+        const opt = el(doc, "option");
+        opt.value = value;
+        opt.textContent = value;
+        select.append(opt);
+      }
+    }
+    if (value) select.value = value;
+  }
+}
+
+function ensureChannelSelect(
+  doc: Document,
+  toolbar: HTMLDivElement,
+  ctx?: SectionCtx,
+): void {
   let channelSelect = toolbar.querySelector<HTMLSelectElement>(
     ".ztr-channel-select",
   );
@@ -574,14 +1323,21 @@ function ensureChannelSelect(doc: Document, toolbar: HTMLDivElement): void {
     created.className = "ztr-select ztr-channel-select";
     created.title = getString("ztr-channel-label");
     created.addEventListener("change", () => {
-      setExplicitChannelId(created.value);
+      // 发起时按本区块标签捕获上下文，在途不串到别的标签
+      const contextId = ctx ? refreshCtxReaderContextId(ctx) : null;
+      const id = contextId ?? created.dataset.ztrCtxId ?? undefined;
+      if (id) created.dataset.ztrCtxId = id;
+      setExplicitChannelId(created.value, id);
     });
     toolbar.prepend(created);
     channelSelects.add(created);
     ensureChannelPrefsSubscription();
     channelSelect = created;
   }
-  populateChannelSelect(channelSelect);
+  populateChannelSelect(
+    channelSelect,
+    ctx ? (refreshCtxReaderContextId(ctx) ?? undefined) : undefined,
+  );
 }
 
 function buildToolbar(
@@ -594,7 +1350,7 @@ function buildToolbar(
   );
   if (!toolbar) return;
 
-  ensureChannelSelect(doc, toolbar);
+  ensureChannelSelect(doc, toolbar, ctx);
 
   if (toolbar.querySelector(".ztr-lang-select")) return;
 
@@ -617,7 +1373,11 @@ function buildToolbar(
   langSelect.title = getString("ztr-target-lang-label");
   langSelect.addEventListener("change", () => {
     prefs.targetLang = langSelect.value;
+    // 本地选择立即同步其余侧栏（偏好观察者也会广播，双保险幂等）
+    syncAllLangSelects();
   });
+  langSelects.add(langSelect);
+  ensureTargetLangObserver();
   toolbar.append(langSelect);
 }
 
@@ -690,11 +1450,13 @@ function buildSelectionCard(ctx: SectionCtx): void {
     // 拼接合成完整段落，走现有管线（格式化→分块→渠道→历史）
     const joined = joinRegions(ctx.selection.get(itemID));
     if (!joined) return;
+    const readerContextId = refreshCtxReaderContextId(ctx) ?? undefined;
     void translateManager
       ?.translate({
         sourceText: joined,
         itemID,
-        channelId: getSelectedChannelId(),
+        readerContextId,
+        channelId: getSelectedChannelId(readerContextId),
       })
       .catch((e) => ztoolkit.log(`[selection] translate error: ${e.message}`));
   });
@@ -749,6 +1511,7 @@ function renderSelectionList(ctx: SectionCtx): void {
         showOrdinal,
         itemID!,
         ctx.selection!,
+        ctx,
       ),
     );
   }
@@ -762,12 +1525,13 @@ function selectionRow(
   showOrdinal: boolean,
   itemID: number,
   selection: SelectionManager,
+  ctx?: SectionCtx,
 ): HTMLDivElement {
   const row = el(doc, "div");
   row.className = "ztr-selection-item";
   row.title = region.text;
   // 行点击 → 阅读器跳页核对
-  row.addEventListener("click", () => navigateToPage(region.pageIndex));
+  row.addEventListener("click", () => navigateToPage(region.pageIndex, ctx));
 
   if (showOrdinal) {
     const seq = el(doc, "span");
@@ -801,15 +1565,12 @@ function selectionRow(
 }
 
 /**
- * 阅读器跳页（行点击核对）。
- * 不复用 ReaderModule.getCurrentReader()：reader.ts → sections.ts 已有依赖
- * （getSelectedChannelId），反向引用会形成循环依赖；此处内联等价查询。
+ * 阅读器跳页（行点击核对）：按区块上下文/标签解析 reader，禁止固定取第一个主窗口。
+ * 优先区块已记录的标签身份，其次 body 所在窗口动态解析。
  */
-function navigateToPage(pageIndex: number): void {
+function navigateToPage(pageIndex: number, ctx?: SectionCtx): void {
   try {
-    const win = Zotero.getMainWindows()[0] as any;
-    const tabID = win?.Zotero_Tabs?.selectedID;
-    const reader = tabID ? Zotero.Reader.getByTabID(tabID) : null;
+    const reader = ctx ? resolveReaderForCtx(ctx) : undefined;
     (reader as any)?.navigate?.({ pageIndex });
   } catch (e) {
     ztoolkit.log(`[selection] navigate error: ${(e as Error).message}`);
@@ -849,22 +1610,34 @@ function ordinal(n: number): string {
 
 /** 当前条目下已成功结束的任务（结果卡片展示的那个；供「当前」徽标精确匹配） */
 function currentSuccessTaskFor(ctx: SectionCtx): TranslateTaskInfo | null {
-  const current = translateManager?.getCurrent();
-  if (
-    current &&
-    current.status === "success" &&
-    ctx.itemID != null &&
-    current.itemID === ctx.itemID
-  ) {
-    return current;
+  if (!translateManager || ctx.itemID == null) return null;
+  const contextId = refreshCtxReaderContextId(ctx);
+  const candidates = [
+    contextId ? translateManager.getLastSuccessTaskByContext(contextId) : null,
+    translateManager.getCurrent(),
+    translateManager.getLatestTaskByContext(contextId ?? undefined),
+  ];
+  for (const task of candidates) {
+    if (
+      task &&
+      task.status === "success" &&
+      task.itemID === ctx.itemID &&
+      // 带上下文的任务必须精确属于本标签；无上下文旧任务才按条目匹配
+      (!task.readerContextId ||
+        (contextId != null && task.readerContextId === contextId))
+    ) {
+      return task;
+    }
   }
-  if (
-    lastSuccessTask &&
-    lastSuccessTask.status === "success" &&
-    ctx.itemID != null &&
-    lastSuccessTask.itemID === ctx.itemID
-  ) {
-    return lastSuccessTask;
+  if (!contextId) {
+    const globalSuccess = translateManager.getLastSuccessTaskByContext();
+    if (
+      globalSuccess?.status === "success" &&
+      globalSuccess.itemID === ctx.itemID &&
+      !globalSuccess.readerContextId
+    ) {
+      return globalSuccess;
+    }
   }
   return null;
 }
@@ -873,15 +1646,21 @@ async function refreshHistoryFor(ctx: SectionCtx): Promise<void> {
   const box = historyBox(ctx);
   if (!box) return;
   const doc = ctx.doc;
+  // 单调序号 + 条目捕获：await 返回后若已切条目/已销毁/有更新请求则丢弃
+  const seq = ++ctx.historySeq;
+  const itemID = ctx.itemID;
+  const isStale = (): boolean =>
+    ctx.destroyed || seq !== ctx.historySeq || ctx.itemID !== itemID;
 
   // 无当前条目：显式空态，绝不回退到全局历史（itemID=null 曾是全局查询的漏洞）
-  if (ctx.itemID == null) {
+  if (itemID == null) {
     box.replaceChildren(emptyState(doc, getString("ztr-no-item-selected")));
     return;
   }
 
   // 只显示当前文章历史（最新在前，上限 HISTORY_LIMIT）
-  const entries = await getHistoryByItem(ctx.itemID, HISTORY_LIMIT);
+  const entries = await getHistoryByItem(itemID, HISTORY_LIMIT);
+  if (isStale() || !ctx.body.contains(box)) return;
   box.replaceChildren();
   if (entries.length === 0) {
     box.append(emptyState(doc, getString("ztr-empty-history")));
@@ -1079,6 +1858,7 @@ function startSummary(
   source: SummarySource,
   container?: HTMLElement,
 ): boolean {
+  if (ctx.destroyed) return false;
   if (!summaryManager) return false;
   if (!summaryManager.hasAvailableLLM()) {
     promptLLMNeeded(ctx);
@@ -1120,7 +1900,7 @@ function promptLLMNeeded(ctx: SectionCtx): void {
     index = -1;
   }
   if (index === 0) {
-    openPluginPreferences();
+    openPluginPreferences(windowFromNode(ctx.body) ?? win);
   }
 }
 
@@ -1130,19 +1910,24 @@ const runningTokens = new WeakMap<HTMLElement, CancelToken>();
 /**
  * 总结流程（最新任务渲染到 #ztr-*-summary；历史条目渲染到内联容器）。
  * @param container 内联容器（历史条目场景）；省略 = 最新任务容器
+ * 导出供单测驱动真实流程；销毁守卫见 isStale。
  */
-async function runSummary(
+export async function runSummary(
   ctx: SectionCtx,
   source: SummarySource,
   container?: HTMLElement,
 ): Promise<void> {
   const sbox = container ?? summaryBox(ctx);
-  if (!sbox || !summaryManager) return;
+  if (!sbox || !summaryManager || ctx.destroyed) return;
   const doc = ctx.doc;
+  // 起始是否挂在真实文档上：仅当起始已连接、之后脱离才算失效；
+  // 从未挂载的测试 DOM（isConnected=false/undefined）不据此误杀正常流程。
+  const wasConnected = (sbox as { isConnected?: unknown }).isConnected === true;
   // 重新生成/重复点击：先取消进行中的流
   runningTokens.get(sbox)?.cancel();
   const token = createCancelToken();
   runningTokens.set(sbox, token);
+  ctx.summaryTokens.add(token);
 
   sbox.replaceChildren();
   const card = el(doc, "div");
@@ -1159,12 +1944,24 @@ async function runSummary(
   text.className = "ztr-result-text ztr-streaming";
   card.append(text);
 
+  // 销毁/被新流取代后失效：destroyCtx 置 destroyed 并取消 token、删除
+  // runningTokens 登记；用户点「取消」仅取消 token（登记仍在、区块存活），
+  // 不算失效，仍照常显示已取消状态。
+  const isStale = (): boolean =>
+    ctx.destroyed ||
+    runningTokens.get(sbox) !== token ||
+    (wasConnected &&
+      ((card as { isConnected?: unknown }).isConnected === false ||
+        (sbox as { isConnected?: unknown }).isConnected === false ||
+        (ctx.body as { isConnected?: unknown }).isConnected === false));
+
   const actions = el(doc, "div");
   actions.className = "ztr-card-actions";
   const hint = el(doc, "span");
   hint.className = "ztr-muted";
   hint.hidden = true;
   const setHint = (msg: string) => {
+    if (isStale()) return;
     hint.textContent = msg;
     hint.hidden = false;
   };
@@ -1181,10 +1978,14 @@ async function runSummary(
     const { text: result } = await summaryManager.summarize(
       source.translatedText,
       (delta) => {
-        text.textContent += delta;
+        if (!isStale()) {
+          text.textContent += delta;
+        }
       },
       token,
     );
+    // await 完成时区块可能已销毁/被取代：不得把结果写回脱离 DOM 的卡片
+    if (isStale()) return;
     badge.textContent = getString("ztr-status-success");
     badge.className = "ztr-badge ztr-badge-success";
     text.classList.remove("ztr-streaming");
@@ -1219,7 +2020,10 @@ async function runSummary(
       }),
     );
   } catch (e) {
-    if (e instanceof CancelError) {
+    // 已销毁/被取代时丢弃错误渲染，不写回失效卡片、不抛异常
+    if (isStale()) {
+      // 仅走 finally 清理登记
+    } else if (e instanceof CancelError) {
       badge.textContent = getString("ztr-status-cancelled");
     } else {
       badge.textContent = getString("ztr-status-fail");
@@ -1227,6 +2031,12 @@ async function runSummary(
       err.className = "ztr-error";
       err.textContent = (e as Error).message;
       card.append(err);
+    }
+  } finally {
+    // finally 只清理登记（Set/Map 删除），不写 DOM；销毁后亦为空操作
+    ctx.summaryTokens.delete(token);
+    if (runningTokens.get(sbox) === token) {
+      runningTokens.delete(sbox);
     }
   }
 }
@@ -1278,17 +2088,36 @@ async function saveSummaryToHistory(
 
 /**
  * 快捷键桥（D6）：对最近成功任务触发总结，渲染到指定窗格。
+ * @param readerContextId 发起总结的阅读器上下文（优先匹配同一标签侧栏）
  * @returns 是否已处理（无任务/无窗格时返回 false，由调用方提示）
  */
 export function summarizeTaskIn(
   kind: "reader" | "item",
   task: TranslateTaskInfo,
+  readerContextId?: string,
 ): boolean {
   if (!summaryManager) return false;
-  const ctx =
-    [...contexts.values()].find(
-      (c) => c.kind === kind && c.rendered && c.body.isConnected,
-    ) ?? [...contexts.values()].find((c) => c.rendered && c.body.isConnected);
+  const live = [...contexts.values()].filter(
+    (c) => !c.destroyed && c.rendered && c.body.isConnected,
+  );
+  // 1) 只要有阅读器上下文（发起参数或任务自带），就只认对应上下文的区块：
+  //    找不到直接返回 false，禁止按 itemID 回退到同文献的另一标签侧栏。
+  const taskContextId = readerContextId ?? task.readerContextId;
+  if (taskContextId) {
+    const ctx =
+      live.find(
+        (c) => c.kind === kind && c.readerContextId === taskContextId,
+      ) ??
+      live.find((c) => c.readerContextId === taskContextId) ??
+      live.find((c) => refreshCtxReaderContextId(c) === taskContextId);
+    if (!ctx) return false;
+    return startSummary(ctx, taskToSummarySource(task));
+  }
+  // 2) 无上下文的旧任务：才允许按 itemID 唯一匹配安全回退，绝不任取一个
+  const byItem = live.filter(
+    (c) => c.kind === kind && task.itemID != null && c.itemID === task.itemID,
+  );
+  const ctx = byItem.length === 1 ? byItem[0] : undefined;
   if (!ctx) return false;
   return startSummary(ctx, taskToSummarySource(task));
 }

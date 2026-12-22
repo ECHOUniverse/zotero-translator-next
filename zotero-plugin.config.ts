@@ -33,15 +33,22 @@ export default defineConfig({
           __env__: `"${process.env.NODE_ENV}"`,
         },
         bundle: true,
-        target: "firefox115",
+        target: "firefox140",
         outfile: `.scaffold/build/addon/content/scripts/${pkg.config.addonRef}.js`,
       },
       {
         // 历史浏览窗口脚本（addon/content/history.xhtml 引用）
         entryPoints: ["src/windows/historyWindow.ts"],
         bundle: true,
-        target: "firefox115",
+        target: "firefox140",
         outfile: `.scaffold/build/addon/content/scripts/ztr-history.js`,
+      },
+      {
+        // 偏好页面脚本（addon/content/preferences.xhtml 引用）
+        entryPoints: ["src/windows/preferencesWindow.ts"],
+        bundle: true,
+        target: "firefox140",
+        outfile: `.scaffold/build/addon/content/scripts/ztr-preferences.js`,
       },
     ],
   },

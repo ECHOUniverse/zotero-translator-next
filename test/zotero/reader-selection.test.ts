@@ -2,7 +2,12 @@ import { assert } from "chai";
 import { config } from "../../package.json";
 import {
   TEST_PDF_BASE64 as PDF_BASE64,
-  visibleReaderSection as readerSection,
+  closeReaderTab,
+  expandReaderUI,
+  openReaderForAttachment,
+  pickMainWindow,
+  sectionForReader,
+  skipWithReason,
 } from "./helpers/open-reader";
 
 /**
@@ -22,10 +27,9 @@ describe("reader selection translate", function () {
   this.timeout(180000);
 
   it("阅读器翻译：任务关联父条目，侧栏卡片显示译文，历史按文章落库", async function () {
-    const win = Zotero.getMainWindows()[0] as any;
+    const win = pickMainWindow() as any;
     if (!win) {
-      this.skip();
-      return;
+      skipWithReason(this, "无可用主窗口，无法验证阅读器划选翻译链路");
     }
 
     // 1. 创建 PDF 附件（真实 PDF，可被 pdf.js 渲染出文本层）
@@ -45,123 +49,112 @@ describe("reader selection translate", function () {
     });
     assert.ok(attachment?.id, "附件创建成功");
 
-    // 2. 打开阅读器 tab
-    await (Zotero.Reader as any).open(attachment.id);
-
-    // 3. 等待阅读器 iframe + 文本层渲染完成（PDF 视图在嵌套 iframe 中）
-    let reader: any = null;
-    let pdfDoc: Document | null = null;
-    let lastDiag = "";
-    const deadline = Date.now() + 60000;
-    const collectDocs = (root: Document, depth = 0): Document[] => {
-      if (depth > 3) return [];
-      const out = [root];
-      for (const f of Array.from(root.querySelectorAll("iframe"))) {
-        const fd = (f as HTMLIFrameElement).contentDocument;
-        if (fd) out.push(...collectDocs(fd, depth + 1));
-      }
-      return out;
+    // 2. 打开阅读器（公开 API；renderToolbar 事件的 doc 用于定位 PDF 文本层）
+    const toolbarDocs: Document[] = [];
+    const onToolbar = (event: any) => {
+      if (event?.doc) toolbarDocs.push(event.doc as Document);
     };
-    while (Date.now() < deadline) {
-      reader = ((Zotero.Reader as any)._readers ?? []).find(
-        (r: any) => r.itemID === attachment.id,
+    try {
+      (Zotero.Reader as any).registerEventListener?.(
+        "renderToolbar",
+        onToolbar,
       );
-      if (reader) {
+    } catch {
+      // 注册失败时仍可由 open() 返回值解析实例（能力检测兜底）
+    }
+    let reader: any = null;
+    try {
+      const opened = await openReaderForAttachment(win, attachment, {
+        window: win,
+        timeoutMs: 60000,
+      });
+      reader = opened.reader;
+
+      // 3. 等待 PDF 文本层渲染完成（文本层在阅读器文档的嵌套 iframe 中，
+      //    文档来自 renderToolbar 公开事件，不取阅读器内部窗口字段）
+      let pdfDoc: Document | null = null;
+      let lastDiag = "";
+      const deadline = Date.now() + 60000;
+      const collectDocs = (root: Document, depth = 0): Document[] => {
+        if (depth > 3) return [];
+        const out = [root];
+        for (const f of Array.from(root.querySelectorAll("iframe"))) {
+          const fd = (f as HTMLIFrameElement).contentDocument;
+          if (fd) out.push(...collectDocs(fd, depth + 1));
+        }
+        return out;
+      };
+      while (Date.now() < deadline) {
+        const docs = toolbarDocs.flatMap((d) => collectDocs(d));
+        pdfDoc =
+          docs.find((d) =>
+            d.querySelector(
+              ".textLayer span, .text-layer span, [data-section-index] span",
+            ),
+          ) ?? null;
+        if (pdfDoc) break;
+        lastDiag = `toolbarDocs=${toolbarDocs.length} docs=${docs.length}`;
+        // 诊断 + 推动文本层渲染（测试环境 pdf.js 文本层偶发不自动挂载）
         try {
-          const rootDoc = reader._iframeWindow?.document;
-          if (rootDoc) {
-            const docs = collectDocs(rootDoc);
-            pdfDoc =
-              docs.find((d) =>
-                d.querySelector(
-                  ".textLayer span, .text-layer span, [data-section-index] span",
-                ),
-              ) ?? null;
-            if (pdfDoc) break;
-            // 诊断 + 推动文本层渲染（测试环境 pdf.js 文本层偶发不自动挂载）
-            try {
-              const viewerFrame = Array.from(
-                rootDoc.querySelectorAll("iframe"),
-              )[0] as HTMLIFrameElement | null;
-              const w = viewerFrame
-                ? (Components as any).utils.waiveXrays(
-                    viewerFrame.contentWindow,
-                  )
-                : null;
-              if (w) {
-                const state = w.eval(`JSON.stringify((() => {
-                  const app = PDFViewerApplication;
-                  const pv = app?.pdfViewer?.getPageView?.(0);
-                  const tl = pv?.textLayer;
-                  if (pv && tl && !tl.div.isConnected) {
-                    try { pv.render({ viewport: pv.viewport }); } catch {
-        // 忽略（测试环境不稳定的 UI 辅助操作）
-      }
-                  }
-                  return {
-                    hasApp: !!app,
-                    hasPv: !!pv,
-                    hasTl: !!tl,
-                    tlConnected: tl ? tl.div.isConnected : null,
-                  };
-                })())`);
-                lastDiag = `viewer=${state}`;
+          const viewerFrame = docs
+            .flatMap((d) => Array.from(d.querySelectorAll("iframe")))
+            .find(
+              (f) =>
+                (f as HTMLIFrameElement).contentWindow &&
+                ((f as HTMLIFrameElement).contentDocument?.querySelector(
+                  "[data-section-index], .textLayer",
+                ) ??
+                  (f as HTMLIFrameElement).contentDocument),
+            ) as HTMLIFrameElement | undefined;
+          const w = viewerFrame
+            ? (Components as any).utils.waiveXrays(viewerFrame.contentWindow)
+            : null;
+          if (w) {
+            const state = w.eval(`JSON.stringify((() => {
+              const app = PDFViewerApplication;
+              const pv = app?.pdfViewer?.getPageView?.(0);
+              const tl = pv?.textLayer;
+              if (pv && tl && !tl.div.isConnected) {
+                try { pv.render({ viewport: pv.viewport }); } catch { /* 忽略 */ }
               }
-            } catch {
-              // 忽略（测试环境不稳定的 UI 辅助操作）
-            }
-          } else {
-            lastDiag = "no iframeWindow yet";
+              return {
+                hasApp: !!app,
+                hasPv: !!pv,
+                hasTl: !!tl,
+                tlConnected: tl ? tl.div.isConnected : null,
+              };
+            })())`);
+            lastDiag = `viewer=${state}`;
           }
-        } catch (e) {
-          lastDiag = `access err: ${(e as Error).message}`;
+        } catch {
+          // 忽略（诊断推送失败不阻断等待）
         }
-      } else {
-        lastDiag = "no reader instance";
+        await new Promise((r) => setTimeout(r, 500));
       }
-      await new Promise((r) => setTimeout(r, 500));
-    }
-    assert.ok(
-      reader && pdfDoc,
-      `阅读器 iframe 与文本层应在 60s 内就绪; reader=${!!reader} doc=${!!pdfDoc}; ${lastDiag}`,
-    );
-
-    // 4. 打开侧栏并强制渲染阅读器 item-details（测试环境侧栏默认折叠，
-    //    collapsed 时 itemDetails.render() 会跳过区块渲染）
-    try {
-      const toggle =
-        reader._iframeWindow.document.getElementById("sidebarToggle");
-      toggle?.click();
-    } catch {
-      // 忽略（测试环境不稳定的 UI 辅助操作）
-    }
-    try {
-      const itemDetails = win.document.querySelector(
-        `item-details[data-tab-id="${reader.tabID}"]`,
+      assert.ok(
+        reader && pdfDoc,
+        `阅读器与文本层应在超时内就绪; reader=${!!reader} doc=${!!pdfDoc}; ${lastDiag}`,
       );
-      if (itemDetails?.render) {
-        try {
-          (itemDetails as any)._collapsed = false;
-        } catch {
-          // 忽略（测试环境不稳定的 UI 辅助操作）
-        }
-        try {
-          const parentPane = itemDetails.closest("context-pane, item-pane");
-          if (parentPane) parentPane.collapsed = false;
-        } catch {
-          // 忽略（测试环境不稳定的 UI 辅助操作）
-        }
-        await itemDetails.render();
+
+      // 4. 用公开方法展开阅读器上下文窗格（不点击内部控件、不碰内部折叠字段）
+      await expandReaderUI(win, reader);
+    } finally {
+      try {
+        (Zotero.Reader as any).unregisterEventListener?.(
+          "renderToolbar",
+          onToolbar,
+        );
+      } catch {
+        // 忽略（清理）
       }
-    } catch {
-      // 忽略（测试环境不稳定的 UI 辅助操作）
     }
 
-    // 5. 等待区块渲染完成（onRender → 工具栏出现）
+    // 5. 等待区块渲染完成（onRender → 工具栏出现；打开阶段已等待渲染，
+    //    这里复核选中标签区块的工具栏下拉存在）
     const deadlineSidebar = Date.now() + 15000;
     let sectionRendered = false;
     while (Date.now() < deadlineSidebar) {
-      const sec = readerSection(win);
+      const sec = sectionForReader(win, reader);
       if (sec?.querySelector(".ztr-toolbar select")) {
         sectionRendered = true;
         break;
@@ -215,7 +208,7 @@ describe("reader selection translate", function () {
       let cardText = "";
       while (Date.now() < deadline3) {
         task = seenTasks.find((t) => t.status !== "cancelled") ?? null;
-        const textEl = readerSection(win)?.querySelector(
+        const textEl = sectionForReader(win, reader)?.querySelector(
           ".ztr-result .ztr-result-text",
         );
         if (textEl) cardText = (textEl as HTMLElement).textContent ?? "";
@@ -258,7 +251,7 @@ describe("reader selection translate", function () {
     } finally {
       registry.invalidate("mymemory");
       try {
-        win.Zotero_Tabs?.closeTab?.(reader.tabID);
+        closeReaderTab(win, reader);
       } catch {
         // 忽略（测试环境不稳定的 UI 辅助操作）
       }

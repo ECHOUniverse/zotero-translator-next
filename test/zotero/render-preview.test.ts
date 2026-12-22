@@ -1,6 +1,11 @@
 import { assert } from "chai";
 import { renderContent } from "../../src/utils/renderContent";
-import { closeReaderTab, openTestReader } from "./helpers/open-reader";
+import {
+  closeReaderTab,
+  openTestReader,
+  pickMainWindow,
+  skipWithReason,
+} from "./helpers/open-reader";
 
 /**
  * 布局回归：在真实区块 body 中构造与 renderHistoryList 完全同构的历史条目 DOM
@@ -142,23 +147,27 @@ describe("layout: history preview full-wrap (direct DOM)", function () {
   }
 
   it("窄车道折叠→展开后长段落全文完整渲染（无布局空洞）", async function () {
-    const win = Zotero.getMainWindows()[0] as any;
+    const win = pickMainWindow() as any;
     if (!win || !win.ZoteroPane) {
-      this.skip();
-      return;
+      skipWithReason(this, "主窗口无 ZoteroPane，无法构造阅读器区块布局");
     }
 
     let reader: any = null;
+    let openedWin: any = win;
     try {
       const opened = await openTestReader(win, TITLE);
       reader = opened.reader;
+      openedWin = opened.window ?? win;
       const body = opened.section.querySelector(
         '[data-type="body"] .ztr-toolbar',
       );
       assert.ok(body, "区块工具栏应已渲染");
 
       const bucket = body!.closest(".ztr-section") as HTMLElement;
-      const { preview, item: histItem } = await buildPreview(win, bucket);
+      const { preview, item: histItem } = await buildPreview(
+        opened.window ?? win,
+        bucket,
+      );
 
       // A. 关键序列复现：把区块正文压到真实窄车道（356px，贴近真实窄窗格 min）。
       //    窗格在 harness 中 width 被 flex 撑开，window.resizeTo 也压不窄，
@@ -212,7 +221,7 @@ describe("layout: history preview full-wrap (direct DOM)", function () {
         "P2 中段应已绘制: " + fail,
       );
     } finally {
-      closeReaderTab(win, reader);
+      closeReaderTab(openedWin, reader);
     }
   });
 });

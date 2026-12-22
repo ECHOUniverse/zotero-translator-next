@@ -8,7 +8,7 @@
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/ECHOUniverse/zotero-translator-next?label=release)](https://github.com/ECHOUniverse/zotero-translator-next/releases/latest)
-[![Zotero](https://img.shields.io/badge/Zotero-7%2F8%2F9-green)](https://www.zotero.org)
+[![Zotero](https://img.shields.io/badge/Zotero-10%2F11-green)](https://www.zotero.org)
 
 [English](./README.en.md) · [方案文档](./docs/plans/PLAN.md)
 
@@ -26,7 +26,7 @@
 
 ## 安装
 
-**要求**：Zotero 7 / 8 / 9（manifest 兼容 `6.999 – 9.0.*`）
+**要求**：Zotero 10 / 11
 
 1. 从 [Releases](https://github.com/ECHOUniverse/zotero-translator-next/releases/latest) 下载 `zotero-translator-next.xpi`
 2. Zotero 菜单：**工具 → 插件 → 齿轮图标 → Install Plugin From File…** 选择该 xpi

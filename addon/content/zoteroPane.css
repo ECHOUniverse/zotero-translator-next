@@ -3,6 +3,11 @@
    以及 @media (prefers-color-scheme: dark) 兜底。
    区块 body 是 HTML div（html: 命名空间注入），故此处用标准 HTML 规则。 */
 
+/* 安全兜底：任何 author display 都不得覆盖 hidden 布尔属性 */
+[hidden] {
+  display: none !important;
+}
+
 .ztr-section {
   display: flex;
   flex-direction: column;
@@ -21,6 +26,37 @@
   width: 100%;
   max-width: 100%;
   contain: inline-size;
+}
+
+/* Zotero 10 独立阅读器窗口面板：XUL vbox 本身不滚动，内部 HTML body 滚动，
+   避免直接让 XUL 元素 overflow 出现不可靠滚动/布局 */
+#ztr-standalone-reader-panel,
+.ztr-standalone-reader-panel {
+  display: flex;
+  flex: 0 0 auto;
+  align-self: stretch;
+  height: auto;
+  flex-direction: column;
+  min-height: 0;
+  width: 360px;
+  min-width: 280px;
+  max-width: 420px;
+  overflow: hidden;
+  overflow-x: hidden;
+  border-left: 1px solid var(--color-border, #ccc);
+  background: var(--fill-quinary, #fff);
+  color: var(--fill-primary, #333);
+  box-sizing: border-box;
+}
+
+#ztr-standalone-reader-panel .ztr-standalone-body,
+.ztr-standalone-reader-panel .ztr-standalone-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 0 10px 12px;
+  box-sizing: border-box;
 }
 
 .ztr-toolbar {
@@ -44,7 +80,7 @@
   line-height: 22px;
   border-radius: 4px;
   border: 1px solid var(--color-border, #ccc);
-  background: var(--fill-quarternary, #fff);
+  background: var(--fill-quaternary, #fff);
   color: var(--fill-primary, #333);
   font-size: 12px;
 }
@@ -274,7 +310,7 @@
   padding: 2px 10px;
   border-radius: 4px;
   border: 1px solid var(--color-border, #ccc);
-  background: var(--fill-quarternary, #fff);
+  background: var(--fill-quaternary, #fff);
   color: var(--fill-primary, #333);
   cursor: pointer;
   font-size: 12px;
@@ -319,7 +355,7 @@
   word-break: break-word;
   font-size: 12px;
   line-height: 1.5;
-  background: var(--fill-quarternary, #f5f5f5);
+  background: var(--fill-quaternary, #f5f5f5);
   border-radius: 4px;
   padding: 4px 6px;
 }
@@ -686,7 +722,7 @@ body.ztr-history-window {
   padding: 3px 10px;
   border-radius: 12px;
   border: 1px solid var(--color-border, #ccc);
-  background: var(--fill-quarternary, #fff);
+  background: var(--fill-quaternary, #fff);
   color: var(--fill-primary, #333);
   font-size: 12px;
   cursor: pointer;

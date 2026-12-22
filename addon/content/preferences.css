@@ -1,5 +1,10 @@
 /* ZoteroTranslatorNext 偏好面板（仅 preferences.xhtml 使用） */
 
+/* 安全兜底：任何 author display 都不得覆盖 hidden 布尔属性 */
+[hidden] {
+  display: none !important;
+}
+
 #ztr-prefs-root,
 .ztr-prefs-root {
   max-width: 48em;

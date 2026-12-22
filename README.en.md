@@ -4,7 +4,7 @@
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/ECHOUniverse/zotero-translator-next?label=release)](https://github.com/ECHOUniverse/zotero-translator-next/releases/latest)
-[![Zotero](https://img.shields.io/badge/Zotero-7%2F8%2F9-green)](https://www.zotero.org)
+[![Zotero](https://img.shields.io/badge/Zotero-10%2F11-green)](https://www.zotero.org)
 
 [中文](./README.md)
 
@@ -22,7 +22,7 @@
 
 ## Installation
 
-**Requirements**: Zotero 7 / 8 / 9 (manifest compatible with `6.999 – 9.0.*`)
+**Requirements**: Zotero 10 / 11
 
 1. Download `zotero-translator-next.xpi` from the [Releases](https://github.com/ECHOUniverse/zotero-translator-next/releases/latest) page
 2. In Zotero: **Tools → Plugins → gear icon → Install Plugin From File…** and select the xpi

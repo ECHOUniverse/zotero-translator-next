@@ -21,5 +21,6 @@ logs
 
 # AI agent 产物（不入库）
 AGENTS.md
-docs/
+docs/*
+!docs/zotero11-acceptance.md
 .sessions/

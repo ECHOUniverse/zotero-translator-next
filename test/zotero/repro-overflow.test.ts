@@ -1,5 +1,10 @@
 import { assert } from "chai";
-import { closeReaderTab, openTestReader } from "./helpers/open-reader";
+import {
+  closeReaderTab,
+  openTestReader,
+  pickMainWindow,
+  skipWithReason,
+} from "./helpers/open-reader";
 
 /**
  * 撑爆回归复现（v0.5.2 用户故障）：窗格内容被 .ztr-history-source 的
@@ -36,23 +41,24 @@ describe("layout: reader pane no overflow (撑爆回归)", function () {
   }
 
   it("阅读器内容窗格不得横向溢出（红灯=撑爆）", async function () {
-    const win = Zotero.getMainWindows()[0] as any;
+    const win = pickMainWindow() as any;
     if (!win || !win.ZoteroPane) {
-      this.skip();
-      return;
+      skipWithReason(this, "主窗口无 ZoteroPane，无法验证阅读器窗格溢出");
     }
 
     let reader: any = null;
+    let openedWin: any = win;
     try {
       const opened = await openTestReader(win, TITLE);
       reader = opened.reader;
+      openedWin = opened.window ?? win;
       const section = opened.section;
       const bodyEl = section.querySelector('[data-type="body"] .ztr-toolbar');
       assert.ok(bodyEl, "区块工具栏应已渲染");
       const bucket = bodyEl!.closest(".ztr-section");
       assert.ok(bucket, "应找到 .ztr-section");
 
-      const doc = win.document;
+      const doc = opened.section.ownerDocument;
       const list = doc.createElement("div");
       list.className = "ztr-history-list";
       const row = doc.createElement("div");
@@ -100,7 +106,7 @@ describe("layout: reader pane no overflow (撑爆回归)", function () {
         "区块 body 不得横向溢出: " + json,
       );
     } finally {
-      closeReaderTab(win, reader);
+      closeReaderTab(openedWin, reader);
     }
   });
 });

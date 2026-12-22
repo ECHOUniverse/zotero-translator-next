@@ -41,16 +41,56 @@ declare const window: Window & {
 const ADDON_INSTANCE = "ZoteroTranslatorNext";
 const ALL_LIMIT = 100000; // 全量（getHistoryByItem 的 LIMIT 上限）
 
-/** 独立 chrome 窗口无 Zotero 全局；从主窗口注入 globalThis */
+function hasUsableZotero(win: any): boolean {
+  try {
+    return Boolean(win && !win.closed && win.Zotero);
+  } catch {
+    return false;
+  }
+}
+
+function getWindowMediator(): any | null {
+  try {
+    const services = (globalThis as any).Services;
+    if (services?.wm) return services.wm;
+  } catch {
+    // ignore
+  }
+  try {
+    return Cc["@mozilla.org/appshell/window-mediator;1"].getService(
+      Ci.nsIWindowMediator,
+    );
+  } catch {
+    return null;
+  }
+}
+
+/** 遍历某类型全部窗口（getEnumerator/hasMoreElements/getNext 能力检测） */
+function enumerateWindows(type: string): any[] {
+  const windows: any[] = [];
+  const wm = getWindowMediator();
+  if (!wm) return windows;
+  try {
+    const enumerator = wm.getEnumerator?.(type);
+    while (enumerator?.hasMoreElements?.()) {
+      windows.push(enumerator.getNext());
+    }
+  } catch {
+    // 枚举不可用时返回空列表，由最近窗口回退处理
+  }
+  return windows;
+}
+
+/**
+ * 独立 chrome 窗口无 Zotero 全局；按顺序找可用窗口注入 globalThis：
+ * 1) globalThis/自身 window 2) opener（发起 openDialog 的窗口）
+ * 3) mediator 遍历全部 navigator:browser 窗口 4) 最近窗口
+ */
 function bindZoteroGlobal(): boolean {
   if (typeof (globalThis as any).Zotero !== "undefined") return true;
   try {
-    const wm = Cc["@mozilla.org/appshell/window-mediator;1"].getService(
-      Ci.nsIWindowMediator,
-    );
-    const mainWin = wm.getMostRecentWindow("navigator:browser") as any;
-    if (mainWin?.Zotero) {
-      (globalThis as any).Zotero = mainWin.Zotero;
+    if (hasUsableZotero(window) && (window as any) !== (globalThis as any)) {
+      (globalThis as any).Zotero = (window as any).Zotero;
       return true;
     }
   } catch {
@@ -58,8 +98,24 @@ function bindZoteroGlobal(): boolean {
   }
   try {
     const opener = (window as any).opener;
-    if (opener?.Zotero) {
+    if (hasUsableZotero(opener)) {
       (globalThis as any).Zotero = opener.Zotero;
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  for (const candidate of enumerateWindows("navigator:browser")) {
+    if (hasUsableZotero(candidate)) {
+      (globalThis as any).Zotero = candidate.Zotero;
+      return true;
+    }
+  }
+  try {
+    const mainWin =
+      getWindowMediator()?.getMostRecentWindow?.("navigator:browser");
+    if (hasUsableZotero(mainWin)) {
+      (globalThis as any).Zotero = mainWin.Zotero;
       return true;
     }
   } catch {
@@ -105,8 +161,44 @@ function syncThemeFromMainWindow(): void {
     const root = document.documentElement;
     const body = document.body;
     if (!root || !body) return;
-    const mainRoot = Zotero.getMainWindows()[0]?.document?.documentElement;
-    const scheme = mainRoot?.getAttribute("data-color-scheme");
+    // 多主窗口：找任意有明确配色的主窗口取色（遍历，不固定第一个）
+    let scheme: string | null | undefined;
+    const mains =
+      typeof (Zotero as any).getMainWindows === "function"
+        ? ((Zotero as any).getMainWindows() ?? [])
+        : enumerateWindows("navigator:browser");
+    for (const mainWin of mains) {
+      const candidate =
+        mainWin?.document?.documentElement?.getAttribute("data-color-scheme");
+      if (candidate === "dark" || candidate === "light") {
+        scheme = candidate;
+        break;
+      }
+    }
+    if (!scheme) {
+      for (const mainWin of enumerateWindows("navigator:browser")) {
+        const candidate =
+          mainWin?.document?.documentElement?.getAttribute("data-color-scheme");
+        if (candidate === "dark" || candidate === "light") {
+          scheme = candidate;
+          break;
+        }
+      }
+    }
+    if (!scheme) {
+      try {
+        const openerScheme = (
+          window as any
+        ).opener?.document?.documentElement?.getAttribute?.(
+          "data-color-scheme",
+        );
+        if (openerScheme === "dark" || openerScheme === "light") {
+          scheme = openerScheme;
+        }
+      } catch {
+        // ignore
+      }
+    }
     if (scheme === "dark" || scheme === "light") {
       root.setAttribute("data-color-scheme", scheme);
       body.setAttribute("data-color-scheme", scheme);
@@ -125,13 +217,19 @@ function syncThemeFromMainWindow(): void {
 }
 
 function resolveInitialItemID(): number | null {
+  // 优先 __ztrPendingItemID（存在性判断，支持 null=未关联条目），
+  // 其次 dialog arguments 的 initialItemID
+  const pendingOwner = window as any;
+  if ("__ztrPendingItemID" in pendingOwner) {
+    const pending = pendingOwner.__ztrPendingItemID;
+    return typeof pending === "number" ? pending : null;
+  }
   const args = (window as any).arguments?.[0];
   if (args && typeof args === "object" && "initialItemID" in args) {
-    return args.initialItemID as number | null;
+    const value = (args as any).initialItemID;
+    return typeof value === "number" ? value : null;
   }
-  const fromAddon = (Zotero as any)[ADDON_INSTANCE]?.data
-    ?.historyWindowInitialItemID;
-  return fromAddon ?? null;
+  return null;
 }
 
 function showFatalError(message: string): void {
@@ -186,6 +284,84 @@ interface Group {
 let groups: Group[] = [];
 let currentTab: number | null | undefined = undefined; // undefined=未选择
 
+/** init 完成信号（showItem 等待它，并发请求由 showChain 串行、最终落在最后一次） */
+let resolveInitReady: () => void = () => undefined;
+const initReadyPromise = new Promise<void>((resolve) => {
+  resolveInitReady = resolve;
+});
+let showSeq = 0;
+let showChain: Promise<void> = Promise.resolve();
+/** 窗口已卸载标记：其后一切异步回调不得再写 DOM（unregister 时置位） */
+let windowUnloaded = false;
+/** loadItem 单调序号：快速切 tab 时旧请求过期 */
+let loadSeq = 0;
+/** reloadGroups 单调序号：与 loadItem 分开计数，互不误伤 */
+let reloadSeq = 0;
+
+/** 本窗口的单例控制器（身份引用，注销时只删自己那份） */
+const historyController = {
+  win: null as any,
+  showItem: (itemID: number | null): Promise<void> => {
+    if (windowUnloaded) return Promise.resolve();
+    const seq = ++showSeq;
+    const run = async (): Promise<void> => {
+      try {
+        (window as any).focus?.();
+      } catch {
+        // 聚焦失败不阻断切换
+      }
+      await initReadyPromise;
+      if (windowUnloaded || seq !== showSeq) return; // 已卸载或被更新的请求取代
+      await reloadGroups(itemID, true);
+    };
+    showChain = showChain.then(run, run);
+    return showChain;
+  },
+};
+
+function registerHistoryController(): void {
+  try {
+    historyController.win = window as any;
+    const data = (Zotero as any)[ADDON_INSTANCE]?.data;
+    if (data) {
+      data.historyWindowController = historyController;
+      if (data.historyWindowOpeningWindow === (window as any)) {
+        delete data.historyWindowOpeningWindow;
+      }
+    }
+  } catch {
+    // 无插件实例时静默（窗口仍可独立使用）
+  }
+}
+
+function unregisterHistoryController(): void {
+  // 先置卸载标记并失效全部进行中的 load/reload/show，再取消总结
+  windowUnloaded = true;
+  loadSeq++;
+  reloadSeq++;
+  showSeq++;
+  // 取消本窗口进行中的总结
+  for (const token of activeSummaryTokens) {
+    try {
+      token.cancel();
+    } catch {
+      // 忽略
+    }
+  }
+  activeSummaryTokens.clear();
+  try {
+    const data = (Zotero as any)[ADDON_INSTANCE]?.data;
+    if (data?.historyWindowController === historyController) {
+      delete data.historyWindowController;
+    }
+    if (data?.historyWindowOpeningWindow === (window as any)) {
+      delete data.historyWindowOpeningWindow;
+    }
+  } catch {
+    // 忽略
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 初始化
 // ---------------------------------------------------------------------------
@@ -194,6 +370,15 @@ async function init(): Promise<void> {
   if (!bindZoteroGlobal()) {
     showFatalError("Zotero API unavailable in history window");
     return;
+  }
+
+  registerHistoryController();
+  try {
+    window.addEventListener("unload", unregisterHistoryController, {
+      once: true,
+    });
+  } catch {
+    // ignore
   }
 
   syncThemeFromMainWindow();
@@ -205,9 +390,11 @@ async function init(): Promise<void> {
     await Zotero.initializationPromise;
     await ensureHistoryTable();
   } catch (e) {
+    if (windowUnloaded) return;
     showFatalError((e as Error).message);
     return;
   }
+  if (windowUnloaded) return;
 
   document.title = str("ztr-history-window-title");
   const title = document.getElementById("ztr-window-title");
@@ -219,46 +406,68 @@ async function init(): Promise<void> {
   if (clearBtn) {
     clearBtn.textContent = "🗑";
     clearBtn.title = str("ztr-clear-item-history");
-    clearBtn.addEventListener("click", () => {
+    clearBtn.addEventListener("click", async () => {
       if (currentTab === undefined) return;
       if (!window.confirm(str("ztr-clear-item-history-confirm"))) return;
-      void deleteHistoryByItem(currentTab).then(() =>
-        reloadGroups(initialItemID),
-      );
+      const clearedTab = currentTab;
+      try {
+        await deleteHistoryByItem(clearedTab);
+      } catch {
+        return;
+      }
+      if (windowUnloaded) return;
+      // 非显式 reload：优先保留用户当前 tab（可能已在等待期间切走），
+      // 当前组被删时由 reloadGroups 按既有规则选第一个分组，不跳回初始条目
+      await reloadGroups(clearedTab);
     });
   }
 
   try {
     await reloadGroups(initialItemID);
   } catch (e) {
+    if (windowUnloaded) return;
     showFatalError((e as Error).message);
   }
 }
 
 /** 重新加载分组 → 重建 tab 条；尽量保持当前 tab */
-async function reloadGroups(initialItemID: number | null): Promise<void> {
+async function reloadGroups(
+  initialItemID: number | null,
+  explicit = false,
+): Promise<void> {
+  if (windowUnloaded) return;
+  const seq = ++reloadSeq;
   const raw = await getHistoryItemGroups();
+  if (windowUnloaded || seq !== reloadSeq) return; // 过期请求：不写 DOM、不覆盖 groups
   groups = raw.map((g) => ({ itemID: g.itemID, count: g.count }));
 
-  // 默认 tab：initialItemID 有历史 → 它；否则第一个分组；孤儿记录存在时「未关联」
+  // 选 tab 优先级：
+  // 1) explicit（showItem 显式请求）→ 请求条目（单例复用时切到发起方条目）
+  // 2) 非显式 reload（如清空本条后）→ 保留用户当前 tab（currentTab 还存在时）
+  // 3) 首次加载（currentTab 未选择）→ initialItemID
+  // 4) 以上都无 → 第一个分组；孤儿记录存在时「未关联」
   let target: number | null | undefined;
   if (groups.length === 0) {
     target = undefined;
-  } else if (
-    initialItemID != null &&
-    groups.some((g) => g.itemID === initialItemID)
-  ) {
+  } else if (explicit && groups.some((g) => g.itemID === initialItemID)) {
     target = initialItemID;
   } else if (
     currentTab !== undefined &&
     groups.some((g) => g.itemID === currentTab)
   ) {
     target = currentTab;
+  } else if (
+    currentTab === undefined &&
+    initialItemID != null &&
+    groups.some((g) => g.itemID === initialItemID)
+  ) {
+    target = initialItemID;
   } else {
     const firstWithItem = groups.find((g) => g.itemID != null);
     target = firstWithItem?.itemID ?? groups[0].itemID;
   }
 
+  if (windowUnloaded || seq !== reloadSeq) return;
   renderTabs(target);
   if (target === undefined) {
     renderEmpty();
@@ -311,6 +520,8 @@ function renderEmpty(): void {
 }
 
 async function loadItem(itemID: number | null): Promise<void> {
+  if (windowUnloaded) return;
+  const seq = ++loadSeq;
   currentTab = itemID;
   // 高亮当前 tab（按 dataset.itemID 匹配）
   document
@@ -333,6 +544,8 @@ async function loadItem(itemID: number | null): Promise<void> {
   } catch (e) {
     loadError = (e as Error).message;
   }
+  // 已卸载/已切到别的 tab/有更新的 load 请求：丢弃，不写 DOM
+  if (windowUnloaded || seq !== loadSeq || currentTab !== itemID) return;
 
   content.replaceChildren();
   if (loadError) {
@@ -444,11 +657,14 @@ function engineName(id: string): string {
 // ---------------------------------------------------------------------------
 
 const runningTokens = new WeakMap<HTMLElement, CancelToken>();
+/** 本窗口全部进行中的总结 token（unload 时统一取消） */
+const activeSummaryTokens = new Set<CancelToken>();
 
 async function runSummary(
   entry: HistoryEntry,
   container: HTMLElement,
 ): Promise<void> {
+  if (windowUnloaded || !container.isConnected) return;
   const sm = summaryManager();
   if (!sm) return;
   if (!sm.hasAvailableLLM()) {
@@ -459,6 +675,7 @@ async function runSummary(
   runningTokens.get(container)?.cancel();
   const token = createCancelToken();
   runningTokens.set(container, token);
+  activeSummaryTokens.add(token);
 
   container.replaceChildren();
   const card = el("div", "ztr-card");
@@ -475,6 +692,7 @@ async function runSummary(
   const hint = el("span", "ztr-muted");
   hint.hidden = true;
   const setHint = (msg: string) => {
+    if (windowUnloaded || !container.isConnected) return;
     hint.textContent = msg;
     hint.hidden = false;
   };
@@ -490,10 +708,12 @@ async function runSummary(
     const { text: result } = await sm.summarize(
       entry.translatedText,
       (delta: string) => {
+        if (windowUnloaded || !container.isConnected) return;
         text.textContent += delta;
       },
       token,
     );
+    if (windowUnloaded || !container.isConnected) return;
     badge.textContent = str("ztr-status-success");
     badge.className = "ztr-badge ztr-badge-success";
     text.classList.remove("ztr-streaming");
@@ -544,6 +764,7 @@ async function runSummary(
     });
     actions.append(regenBtn);
   } catch (e) {
+    if (windowUnloaded || !container.isConnected) return;
     if (e instanceof CancelError) {
       badge.textContent = str("ztr-status-cancelled");
     } else {
@@ -551,6 +772,11 @@ async function runSummary(
       const err = el("div", "ztr-error");
       err.textContent = (e as Error).message;
       card.append(err);
+    }
+  } finally {
+    activeSummaryTokens.delete(token);
+    if (runningTokens.get(container) === token) {
+      runningTokens.delete(container);
     }
   }
 }
@@ -560,4 +786,6 @@ async function runSummary(
 // ---------------------------------------------------------------------------
 
 bindZoteroGlobal();
-void init();
+void init()
+  .catch(() => undefined)
+  .finally(() => resolveInitReady());
