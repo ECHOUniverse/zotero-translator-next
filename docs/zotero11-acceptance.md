@@ -69,13 +69,18 @@
 > **本机自动化记录（2026-12-22）**：macOS 27.3、Zotero 11.0
 > （BuildID 20261221135807，Gecko 153），在临时副本
 > `strict_max_version=11.*` 下运行真实集成矩阵，结果为 `20 passed`
-> （另 1 项真实网络翻译用例按既有设计 pending）；仓库内 manifest 仍保持
-> `strict_max_version=10.*`、插件版本仍为 `0.12.1`。
+> （另 1 项真实网络翻译用例按既有设计 pending）；当时仓库内 manifest 为
+> `strict_max_version=10.*`、插件版本为 `0.12.1`。本机实际 Zotero 11.0
+> 也已完成安装与激活验证（`active=true`、`appDisabled=false`）。
 >
 > **尚未执行**：Zotero 10 本机实跑、官方双版本 CI 矩阵，以及上表 13 项
 > macOS 真机手动验收；真实按键、视觉、偏好页与历史窗口手动切换仍需
 > 真机确认。下表描述集成测试覆盖范围；能力检测未命中时的 skip 不算覆盖，
 > 也不得据此把任何真机项改为“通过”。
+>
+> **发布说明（2026-12-22）**：用户明确要求发布，本次按原计划先发布
+> `0.13.0-beta.1` 预发布观察版，并将 `strict_max_version` 改为 `11.*`；
+> 上表 13 项真机手动验收仍未逐项执行，均保持“待执行”。
 
 集成测试计划位于 `test/zotero/`（真实 Zotero 进程内，只用公开 API：
 `Reader.open` 返回值、`Reader.getByTabID`、`renderToolbar` 事件、
