@@ -57,10 +57,10 @@
 | 12 | 待执行 |  |  |  |  |
 | 13 | 待执行 |  |  |  |  |
 
-## 发布门槛 / Release gates（待执行）
+## 发布门槛 / Release gates（手动验收待执行）
 
 - [ ] 待执行：Zotero 11 beta 真机上完成上表全部必备项（1–13），并填写证据。
-- [ ] 待执行：自动化门槛通过（`npm run test:unit`、`tsc --noEmit`、`npm run lint:check`、双版本 CI 集成矩阵）。
+- [x] 已通过（2026-12-22）：自动化门槛（`npm run test:unit` 243 passing、`tsc --noEmit`、`npm run lint:check`、`npm run build`、双版本 CI 集成矩阵 run `51006817519`，Zotero `10.0.11` 与 `11.0-beta.15+738790170`）。
 - [ ] 待执行：双门槛通过后才把 `strict_max_version` 由 `10.*` 改为 `11.*`，并先发布 `0.13.0-beta.1` 观察。
 - [ ] 待执行：观察无回退后再发布 `0.13.0`；本文件记录与发布版本对应。
 
@@ -72,11 +72,13 @@
 > （另 1 项真实网络翻译用例按既有设计 pending）；当时仓库内 manifest 为
 > `strict_max_version=10.*`、插件版本为 `0.12.1`。本机实际 Zotero 11.0
 > 也已完成安装与激活验证（`active=true`、`appDisabled=false`）。
+> macOS 上的 Zotero 10.0.11 本机真实集成测试为 `17 passed`（5 项 Zotero
+> 11 专属用例按设计 pending）；GitHub Actions 双版本 CI（run
+> `51006817519`）同样全部通过。
 >
-> **尚未执行**：Zotero 10 本机实跑、官方双版本 CI 矩阵，以及上表 13 项
-> macOS 真机手动验收；真实按键、视觉、偏好页与历史窗口手动切换仍需
-> 真机确认。下表描述集成测试覆盖范围；能力检测未命中时的 skip 不算覆盖，
-> 也不得据此把任何真机项改为“通过”。
+> **尚未执行**：上表 13 项 macOS 真机手动验收；真实按键、视觉、偏好页与
+> 历史窗口手动切换仍需真机确认。下表描述集成测试覆盖范围；能力检测未命中
+> 时的 skip 不算覆盖，也不得据此把任何真机项改为“通过”。
 >
 > **发布说明（2026-12-22）**：用户明确要求发布，本次按原计划先发布
 > `0.13.0-beta.1` 预发布观察版，并将 `strict_max_version` 改为 `11.*`；
@@ -105,4 +107,4 @@
 - Zotero 10 stable：`10.0.11`（`https://download.zotero.org/client/release/10.0.11/Zotero-10.0.11_linux-x86_64.tar.xz`）
 - Zotero 11 beta：`11.0-beta.15+738790170`（`https://download.zotero.org/client/beta/11.0-beta.15%2B738790170/Zotero-11.0-beta.15%2B738790170_linux-x86_64.tar.xz`）
 - CI 下载后解压 `.tar.xz`，用 `application.ini` 的 `Version=` 做精确比较断言；找不到、为空、多个候选或不相等时明确报错，不静默放行。两个固定包的 ini 原文均已核验：10 为 `Version=10.0.11`，11 为 `Version=11.0-beta.15+738790170`（均带完整写法，11 含 `+` 与 `beta`）。
-- 以上版本仅为测试矩阵固定值；`strict_max_version` 在验收通过前保持 `10.*`，插件版本不 bump。
+- 以上版本仅为测试矩阵固定值；为准备 `0.13.0-beta.1` 预发布，仓库内 `strict_max_version` 已改为 `11.*`（手动验收仍待执行）。
